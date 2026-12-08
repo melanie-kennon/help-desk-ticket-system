@@ -1,0 +1,41 @@
+{% extends "base.html" %}
+{% block title %}{{ ticket["title"] }} — Help Desk Ticket System{% endblock %}
+{% block content %}
+<h2>{{ ticket["title"] }}</h2>
+<table>
+  <tr><th>Status</th><td>{{ ticket["status"] }}</td></tr>
+  <tr><th>Priority</th><td>{{ ticket["priority"] }}</td></tr>
+  <tr><th>Category</th><td>{{ ticket["category"] }}</td></tr>
+  <tr><th>Customer</th><td>{{ ticket["customer_name"] or "-" }}{% if ticket["customer_email"] %} ({{ ticket["customer_email"] }}){% endif %}</td></tr>
+  <tr><th>Assigned To</th><td>{{ ticket["staff_name"] or "Unassigned" }}</td></tr>
+  <tr><th>Created</th><td>{{ ticket["created_date"] }}</td></tr>
+  <tr><th>Description</th><td>{{ ticket["description"] }}</td></tr>
+</table>
+
+<h3>Change status</h3>
+<form method="post" action="{{ url_for('change_status', ticket_id=ticket['id']) }}">
+  <select name="status">
+    {% for s in statuses %}
+    <option value="{{ s }}" {% if ticket["status"] == s %}selected{% endif %}>{{ s }}</option>
+    {% endfor %}
+  </select>
+  <button type="submit">Update status</button>
+</form>
+
+<h3>Assign to staff</h3>
+<form method="post" action="{{ url_for('assign_ticket', ticket_id=ticket['id']) }}">
+  <select name="staff_id">
+    <option value="">— Unassigned —</option>
+    {% for member in staff %}
+    <option value="{{ member['id'] }}" {% if ticket["staff_id"] == member["id"] %}selected{% endif %}>{{ member["name"] }} ({{ member["role"] }})</option>
+    {% endfor %}
+  </select>
+  <button type="submit">Assign</button>
+</form>
+
+<form method="post" action="{{ url_for('delete_ticket', ticket_id=ticket['id']) }}" onsubmit="return confirm('Delete this ticket?');">
+  <button type="submit" class="danger">Delete ticket</button>
+</form>
+
+<p><a href="{{ url_for('tickets') }}">Back to all tickets</a></p>
+{% endblock %}

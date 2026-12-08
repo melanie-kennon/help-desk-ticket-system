@@ -1,0 +1,28 @@
+{% extends "base.html" %}
+{% block title %}Customers — Help Desk Ticket System{% endblock %}
+{% block content %}
+<h2>Customers</h2>
+
+<h3>Add a customer</h3>
+<form method="post" action="{{ url_for('add_customer') }}">
+  <input type="text" name="name" placeholder="Name" required>
+  <input type="email" name="email" placeholder="Email">
+  <input type="text" name="phone" placeholder="Phone">
+  <button type="submit">Add customer</button>
+</form>
+
+{% if customers %}
+<table>
+  <tr><th>Name</th><th>Email</th><th>Phone</th></tr>
+  {% for customer in customers %}
+  <tr>
+    <td>{{ customer["name"] }}</td>
+    <td>{{ customer["email"] or "-" }}</td>
+    <td>{{ customer["phone"] or "-" }}</td>
+  </tr>
+  {% endfor %}
+</table>
+{% else %}
+<p>No customers yet. Add your first customer above.</p>
+{% endif %}
+{% endblock %}

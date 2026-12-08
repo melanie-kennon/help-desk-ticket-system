@@ -1,0 +1,50 @@
+{% extends "base.html" %}
+{% block title %}Tickets — Help Desk Ticket System{% endblock %}
+{% block content %}
+<h2>Tickets</h2>
+
+<form method="get" action="{{ url_for('tickets') }}">
+  <input type="text" name="q" placeholder="Search tickets..." value="{{ search }}">
+  <select name="status">
+    <option value="">All statuses</option>
+    {% for s in statuses %}
+    <option value="{{ s }}" {% if status == s %}selected{% endif %}>{{ s }}</option>
+    {% endfor %}
+  </select>
+  <select name="priority">
+    <option value="">All priorities</option>
+    {% for p in priorities %}
+    <option value="{{ p }}" {% if priority == p %}selected{% endif %}>{{ p }}</option>
+    {% endfor %}
+  </select>
+  <select name="category">
+    <option value="">All categories</option>
+    {% for c in categories %}
+    <option value="{{ c }}" {% if category == c %}selected{% endif %}>{{ c }}</option>
+    {% endfor %}
+  </select>
+  <button type="submit">Search / Filter</button>
+  <a href="{{ url_for('tickets') }}">Clear</a>
+</form>
+
+<p><a href="{{ url_for('new_ticket') }}">+ New Ticket</a></p>
+
+{% if tickets %}
+<table>
+  <tr><th>Date</th><th>Title</th><th>Customer</th><th>Assigned To</th><th>Category</th><th>Priority</th><th>Status</th></tr>
+  {% for ticket in tickets %}
+  <tr>
+    <td>{{ ticket["created_date"] }}</td>
+    <td><a href="{{ url_for('ticket_detail', ticket_id=ticket['id']) }}">{{ ticket["title"] }}</a></td>
+    <td>{{ ticket["customer_name"] or "-" }}</td>
+    <td>{{ ticket["staff_name"] or "Unassigned" }}</td>
+    <td>{{ ticket["category"] }}</td>
+    <td>{{ ticket["priority"] }}</td>
+    <td>{{ ticket["status"] }}</td>
+  </tr>
+  {% endfor %}
+</table>
+{% else %}
+<p>No tickets match that search. Try a different search or create a new ticket.</p>
+{% endif %}
+{% endblock %}

@@ -1,0 +1,28 @@
+{% extends "base.html" %}
+{% block title %}Staff — Help Desk Ticket System{% endblock %}
+{% block content %}
+<h2>Staff</h2>
+
+<h3>Add a staff member</h3>
+<form method="post" action="{{ url_for('add_staff') }}">
+  <input type="text" name="name" placeholder="Name" required>
+  <input type="email" name="email" placeholder="Email">
+  <input type="text" name="role" placeholder="Role (for example Support Technician)">
+  <button type="submit">Add staff member</button>
+</form>
+
+{% if staff %}
+<table>
+  <tr><th>Name</th><th>Email</th><th>Role</th></tr>
+  {% for member in staff %}
+  <tr>
+    <td>{{ member["name"] }}</td>
+    <td>{{ member["email"] or "-" }}</td>
+    <td>{{ member["role"] or "-" }}</td>
+  </tr>
+  {% endfor %}
+</table>
+{% else %}
+<p>No staff yet. Add your first staff member above.</p>
+{% endif %}
+{% endblock %}

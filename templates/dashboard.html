@@ -1,0 +1,94 @@
+{% extends "base.html" %}
+{% block title %}Dashboard — Help Desk Ticket System{% endblock %}
+{% block content %}
+<h2>Dashboard</h2>
+
+<div class="cards">
+  <div class="card">
+    <p class="card-label">Total Tickets</p>
+    <p class="card-value">{{ total_tickets }}</p>
+  </div>
+  <div class="card">
+    <p class="card-label">Open Tickets</p>
+    <p class="card-value">{{ open_tickets }}</p>
+  </div>
+  <div class="card">
+    <p class="card-label">In Progress</p>
+    <p class="card-value">{{ in_progress }}</p>
+  </div>
+  <div class="card">
+    <p class="card-label">Resolved / Closed</p>
+    <p class="card-value">{{ resolved_closed }}</p>
+  </div>
+  <div class="card">
+    <p class="card-label">Waiting</p>
+    <p class="card-value">{{ waiting }}</p>
+  </div>
+  <div class="card">
+    <p class="card-label">Customers</p>
+    <p class="card-value">{{ total_customers }}</p>
+  </div>
+</div>
+
+{% if urgent_open %}
+<div class="alert alert-danger">
+  <strong>Urgent open tickets — look at these first:</strong>
+  <ul>
+    {% for ticket in urgent_open %}
+    <li><a href="{{ url_for('ticket_detail', ticket_id=ticket['id']) }}">{{ ticket["title"] }}</a> — {{ ticket["created_date"] }}</li>
+    {% endfor %}
+  </ul>
+</div>
+{% endif %}
+
+<div class="charts">
+  <div class="chart-box">
+    <h3>Tickets by Status</h3>
+    <canvas id="statusChart"></canvas>
+  </div>
+  <div class="chart-box">
+    <h3>Tickets by Category</h3>
+    <canvas id="categoryChart"></canvas>
+  </div>
+</div>
+
+<h3>Most Recent Tickets</h3>
+{% if recent_tickets %}
+<table>
+  <tr><th>Date</th><th>Title</th><th>Customer</th><th>Assigned To</th><th>Priority</th><th>Status</th></tr>
+  {% for ticket in recent_tickets %}
+  <tr>
+    <td>{{ ticket["created_date"] }}</td>
+    <td><a href="{{ url_for('ticket_detail', ticket_id=ticket['id']) }}">{{ ticket["title"] }}</a></td>
+    <td>{{ ticket["customer_name"] or "-" }}</td>
+    <td>{{ ticket["staff_name"] or "Unassigned" }}</td>
+    <td>{{ ticket["priority"] }}</td>
+    <td>{{ ticket["status"] }}</td>
+  </tr>
+  {% endfor %}
+</table>
+{% else %}
+<p>No tickets yet. Create your first ticket on the New Ticket page.</p>
+{% endif %}
+
+<script>
+fetch("{{ url_for('chart_data') }}")
+  .then(function (response) { return response.json(); })
+  .then(function (data) {
+    new Chart(document.getElementById("statusChart"), {
+      type: "bar",
+      data: {
+        labels: data.statuses,
+        datasets: [{ label: "Tickets", data: data.status_counts }]
+      }
+    });
+    new Chart(document.getElementById("categoryChart"), {
+      type: "doughnut",
+      data: {
+        labels: data.categories,
+        datasets: [{ data: data.category_counts }]
+      }
+    });
+  });
+</script>
+{% endblock %}

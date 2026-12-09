@@ -142,13 +142,13 @@ check("rule can be turned back on", b"Turn off" in r.data)
 ticket = make_ticket("Crash once more", "It will crash on open.")
 check("turned-on rule fires again", ticket["priority"] == "Urgent")
 
-# --- 6. A tag rule is skipped cleanly when the tags table is missing. --
+# --- 6. A tag rule tags the ticket now the tags table exists. --------
 conn = db()
-check("ticket_tags table does not exist in this branch",
+check("ticket_tags table exists now the SLA work is merged in",
       conn.execute(
           "SELECT COUNT(*) FROM sqlite_master"
           " WHERE type = 'table' AND name = 'ticket_tags'"
-      ).fetchone()[0] == 0)
+      ).fetchone()[0] == 1)
 conn.close()
 r = client.post("/rules/add", data={
     "name": "Tag wifi tickets", "keyword": "wifi",
@@ -160,11 +160,12 @@ ticket = make_ticket("Acme wifi keeps dropping",
 check("ticket with a tag keyword is still created fine",
       ticket is not None and ticket["title"] == "Acme wifi keeps dropping")
 conn = db()
-check("no ticket_tags table was created by the tag rule",
+check("the tag rule tagged the new ticket",
       conn.execute(
-          "SELECT COUNT(*) FROM sqlite_master"
-          " WHERE type = 'table' AND name = 'ticket_tags'"
-      ).fetchone()[0] == 0)
+          "SELECT COUNT(*) FROM ticket_tags"
+          " WHERE ticket_id = ? AND tag = 'network'",
+          (ticket["id"],),
+      ).fetchone()[0] == 1)
 conn.close()
 
 # --- 7. Attachments: upload, download, delete. -------------------------
@@ -264,9 +265,13 @@ conn.execute(
 conn.execute(
     "INSERT INTO ticket_tags (business_id, ticket_id, tag)"
     " VALUES (?, ?, ?)", (acme["id"], printer_ticket_id, "printer"))
+alice_id = conn.execute(
+    "SELECT id FROM users WHERE email = 'alice@acme.example'"
+).fetchone()["id"]
 conn.execute(
-    "INSERT INTO time_entries (business_id, ticket_id, minutes)"
-    " VALUES (?, ?, ?)", (acme["id"], printer_ticket_id, 15))
+    "INSERT INTO time_entries (business_id, ticket_id, user_id, minutes,"
+    " entry_date) VALUES (?, ?, ?, ?, '2026-12-09')",
+    (acme["id"], printer_ticket_id, alice_id, 15))
 conn.commit()
 conn.close()
 client.get("/logout")

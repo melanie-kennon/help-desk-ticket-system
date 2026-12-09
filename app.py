@@ -26,6 +26,9 @@ What it does:
   Starter plan (see config.py). Billing is config only for now —
   no Stripe product or key is created here.
 - Reports: download your business's tickets as an Excel file.
+- Reply and fix timers (SLA): plain clock math by priority,
+  with an Overdue list on the dashboard. Tags on tickets, and
+  time logged on tickets, shown as hours and minutes.
 
 How it works:
 - Plain Python + Flask. Turso in production when TURSO_DATABASE_URL
@@ -161,6 +164,20 @@ def migrate_old_db(db):
         db.execute("ALTER TABLE customers ADD COLUMN password_hash TEXT")
     if "merged_into_id" not in _table_columns(db, "tickets"):
         db.execute("ALTER TABLE tickets ADD COLUMN merged_into_id INTEGER")
+    ticket_cols = _table_columns(db, "tickets")
+    for col, ddl in (
+        ("created_at", "TEXT"),
+        ("first_response_at", "TEXT"),
+        ("resolved_at", "TEXT"),
+    ):
+        if col not in ticket_cols:
+            db.execute("ALTER TABLE tickets ADD COLUMN %s %s" % (col, ddl))
+    # Old tickets only have a date. Treat them as made at midnight
+    # on that date, so the reply and fix timers still work.
+    db.execute(
+        "UPDATE tickets SET created_at = created_date || 'T00:00:00'"
+        " WHERE created_at IS NULL"
+    )
     biz_cols = _table_columns(db, "businesses")
     for col, ddl in (
         ("plan", "TEXT NOT NULL DEFAULT 'trial'"),
@@ -336,6 +353,31 @@ def init_db():
     if demo_logins_enabled():
         if db.execute("SELECT COUNT(*) FROM businesses").fetchone()[0] == 0:
             seed_data(db)
+    # SLA / tags / time tables
+    db.executescript(
+        """
+        CREATE TABLE IF NOT EXISTS ticket_tags (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            business_id INTEGER NOT NULL,
+            ticket_id INTEGER NOT NULL,
+            tag TEXT NOT NULL,
+            FOREIGN KEY (business_id) REFERENCES businesses (id),
+            FOREIGN KEY (ticket_id) REFERENCES tickets (id)
+        );
+        CREATE TABLE IF NOT EXISTS time_entries (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            business_id INTEGER NOT NULL,
+            ticket_id INTEGER NOT NULL,
+            user_id INTEGER NOT NULL,
+            minutes INTEGER NOT NULL,
+            note TEXT,
+            entry_date TEXT NOT NULL,
+            FOREIGN KEY (business_id) REFERENCES businesses (id),
+            FOREIGN KEY (ticket_id) REFERENCES tickets (id),
+            FOREIGN KEY (user_id) REFERENCES users (id)
+        );
+        """
+    )
     db.commit()
 
 
@@ -412,9 +454,11 @@ def seed_data(db):
     ]
     db.executemany(
         "INSERT INTO tickets (business_id, user_id, title, description,"
-        " customer_id, staff_id, category, priority, status, created_date)"
-        " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-        [(business_id, user_id) + t for t in tickets],
+        " customer_id, staff_id, category, priority, status, created_date,"
+        " created_at)"
+        " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        [(business_id, user_id) + t + (t[7] + "T00:00:00",)
+         for t in tickets],
     )
 
 
@@ -721,6 +765,22 @@ def dashboard():
     total_customers = db.execute(
         "SELECT COUNT(*) FROM customers WHERE business_id = ?", (bid,)
     ).fetchone()[0]
+    # Overdue tickets: past the first-reply time with no reply yet,
+    # or past the fix time and still not fixed. Plain clock math.
+    overdue_tickets = []
+    for row in db.execute(
+        "SELECT * FROM tickets WHERE business_id = ?", (bid,)
+    ).fetchall():
+        info = sla_info(row)
+        if info["overdue"]:
+            missed = []
+            if info["response_overdue"]:
+                missed.append("first reply")
+            if info["resolve_overdue"]:
+                missed.append("fix")
+            overdue_tickets.append(
+                {"ticket": row, "missed": " and ".join(missed)}
+            )
     recent = db.execute(
         """
         SELECT t.*, c.name AS customer_name, s.name AS staff_name
@@ -741,6 +801,7 @@ def dashboard():
         waiting=waiting,
         resolved_closed=resolved,
         urgent_open=urgent_open,
+        overdue_tickets=overdue_tickets,
         total_customers=total_customers,
         recent_tickets=recent,
     )
@@ -779,7 +840,9 @@ def chart_data():
 # Tickets
 # ---------------------------------------------------------------------------
 
-def ticket_list_query(bid, search="", status="", priority="", category=""):
+def ticket_list_query(bid, search="", status="", priority="", category="",
+                      staff_id="", customer_id="", tag="",
+                      date_from="", date_to=""):
     """Build the filtered ticket list query. Returns (sql, args)."""
     sql = """
         SELECT t.*, c.name AS customer_name, s.name AS staff_name
@@ -801,6 +864,25 @@ def ticket_list_query(bid, search="", status="", priority="", category=""):
     if category:
         sql += " AND t.category = ?"
         args.append(category)
+    if staff_id:
+        sql += " AND t.staff_id = ?"
+        args.append(staff_id)
+    if customer_id:
+        sql += " AND t.customer_id = ?"
+        args.append(customer_id)
+    if tag:
+        sql += (
+            " AND EXISTS (SELECT 1 FROM ticket_tags tt"
+            " WHERE tt.ticket_id = t.id AND tt.business_id = ?"
+            " AND tt.tag = ?)"
+        )
+        args += [bid, tag]
+    if date_from:
+        sql += " AND t.created_date >= ?"
+        args.append(date_from)
+    if date_to:
+        sql += " AND t.created_date <= ?"
+        args.append(date_to)
     sql += " ORDER BY t.created_date DESC, t.id DESC"
     return sql, args
 
@@ -814,7 +896,15 @@ def tickets():
     status = request.args.get("status", "")
     priority = request.args.get("priority", "")
     category = request.args.get("category", "")
-    sql, args = ticket_list_query(bid, search, status, priority, category)
+    staff_id = request.args.get("staff_id", "")
+    customer_id = request.args.get("customer_id", "")
+    tag = request.args.get("tag", "").strip()
+    date_from = request.args.get("from", "")
+    date_to = request.args.get("to", "")
+    sql, args = ticket_list_query(
+        bid, search, status, priority, category,
+        staff_id, customer_id, tag, date_from, date_to,
+    )
     rows = db.execute(sql, args).fetchall()
     customers = db.execute(
         "SELECT * FROM customers WHERE business_id = ? ORDER BY name", (bid,)
@@ -822,9 +912,27 @@ def tickets():
     staff = db.execute(
         "SELECT * FROM staff WHERE business_id = ? ORDER BY name", (bid,)
     ).fetchall()
+    # Tags and reply/fix timers for each ticket on this page.
+    ticket_tags = {}
+    sla_labels = {}
+    if rows:
+        ids = [row["id"] for row in rows]
+        placeholders = ",".join("?" * len(ids))
+        for row in db.execute(
+            "SELECT ticket_id, tag FROM ticket_tags"
+            " WHERE business_id = ? AND ticket_id IN (%s)"
+            " ORDER BY tag" % placeholders,
+            (bid,) + tuple(ids),
+        ).fetchall():
+            ticket_tags.setdefault(row["ticket_id"], []).append(row["tag"])
+        for row in rows:
+            sla_labels[row["id"]] = sla_info(row)["due_text"]
     return render_template(
         "tickets.html", tickets=rows, search=search, status=status,
         priority=priority, category=category,
+        staff_id=staff_id, customer_id=customer_id, tag=tag,
+        date_from=date_from, date_to=date_to,
+        ticket_tags=ticket_tags, sla_labels=sla_labels,
         statuses=STATUSES, priorities=PRIORITIES, categories=CATEGORIES,
         customers=customers, staff=staff,
     )
@@ -852,10 +960,12 @@ def new_ticket():
             priority = "Medium"
         cur = db.execute(
             "INSERT INTO tickets (business_id, user_id, title, description,"
-            " customer_id, staff_id, category, priority, status, created_date)"
-            " VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'Open', ?)",
+            " customer_id, staff_id, category, priority, status, created_date,"
+            " created_at)"
+            " VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'Open', ?, ?)",
             (bid, uid, title, description, customer_id, staff_id,
-             category, priority, date.today().isoformat()),
+             category, priority, date.today().isoformat(),
+             datetime.now().isoformat()),
         )
         # Simple rules run on every new ticket (see
         # apply_automation_rules below).
@@ -964,12 +1074,35 @@ def ticket_detail(ticket_id):
         ).fetchone()
         if other is not None:
             links.append((link, other))
+    tags = db.execute(
+        "SELECT tag FROM ticket_tags"
+        " WHERE business_id = ? AND ticket_id = ? ORDER BY tag",
+        (bid, ticket_id),
+    ).fetchall()
+    time_entries = db.execute(
+        """
+        SELECT te.*, u.name AS user_name
+        FROM time_entries te
+        LEFT JOIN users u ON u.id = te.user_id
+        WHERE te.business_id = ? AND te.ticket_id = ?
+        ORDER BY te.entry_date DESC, te.id DESC
+        """,
+        (bid, ticket_id),
+    ).fetchall()
+    total_minutes = db.execute(
+        "SELECT COALESCE(SUM(minutes), 0) FROM time_entries"
+        " WHERE business_id = ? AND ticket_id = ?",
+        (bid, ticket_id),
+    ).fetchone()[0]
     return render_template(
         "ticket_detail.html", ticket=ticket, staff=staff, statuses=STATUSES,
         replies=replies, internal_notes=internal_notes, rating=rating,
         canned=canned, prefill=prefill, rating_labels=RATING_LABELS,
         attachments=attachments, other_tickets=other_tickets,
         merged_target=merged_target, links=links,
+        sla=sla_info(ticket), tags=tags, time_entries=time_entries,
+        total_minutes=total_minutes,
+        total_time_text=format_minutes(total_minutes),
     )
 
 
@@ -983,7 +1116,8 @@ def change_status(ticket_id):
     db = get_db()
     bid = current_business_id()
     ticket = db.execute(
-        "SELECT merged_into_id FROM tickets WHERE id = ? AND business_id = ?",
+        "SELECT merged_into_id, resolved_at FROM tickets"
+        " WHERE id = ? AND business_id = ?",
         (ticket_id, bid),
     ).fetchone()
     if ticket is None:
@@ -996,9 +1130,16 @@ def change_status(ticket_id):
             " reopened." % ticket["merged_into_id"]
         )
         return redirect(url_for("ticket_detail", ticket_id=ticket_id))
+    if new_status in ("Resolved", "Closed"):
+        # Fixed now, unless it was already marked fixed before.
+        resolved_at = ticket["resolved_at"] or datetime.now().isoformat()
+    else:
+        # Reopened: the fix timer starts again.
+        resolved_at = None
     db.execute(
-        "UPDATE tickets SET status = ? WHERE id = ? AND business_id = ?",
-        (new_status, ticket_id, bid),
+        "UPDATE tickets SET status = ?, resolved_at = ?"
+        " WHERE id = ? AND business_id = ?",
+        (new_status, resolved_at, ticket_id, bid),
     )
     db.commit()
     return redirect(url_for("ticket_detail", ticket_id=ticket_id))
@@ -1125,6 +1266,10 @@ def add_reply(ticket_id):
          datetime.now().isoformat()),
     )
     db.commit()
+    if not is_internal:
+        # A public staff reply is the first reply: the reply timer
+        # stops here (see record_first_response).
+        record_first_response(db, bid, ticket_id)
     flash("Internal note saved." if is_internal else "Reply sent.")
     return redirect(url_for("ticket_detail", ticket_id=ticket_id))
 
@@ -1900,6 +2045,223 @@ def export_excel():
     return send_file(
         path, as_attachment=True, download_name="tickettidy-report.xlsx"
     )
+
+
+# --- SLA, tags, time tracking ---
+
+def _parse_datetime(value):
+    """An ISO datetime string as a datetime, or None if it is not one."""
+    if not value:
+        return None
+    try:
+        return datetime.fromisoformat(value)
+    except ValueError:
+        return None
+
+
+def _ticket_created_at(ticket):
+    """When a ticket was made, as a datetime.
+
+    New tickets store the full date and time. Old ones only have a
+    date, so they count as made at midnight on that date.
+    """
+    created = _parse_datetime(ticket["created_at"]) if _has_key(ticket, "created_at") else None
+    if created is not None:
+        return created
+    created_date = ticket["created_date"] if _has_key(ticket, "created_date") else None
+    if created_date:
+        return _parse_datetime(created_date + "T00:00:00")
+    return None
+
+
+def _has_key(row, name):
+    """True when a database row (or plain dict) has this column."""
+    try:
+        row[name]
+    except (KeyError, IndexError, TypeError):
+        return False
+    return True
+
+
+def _format_wait(delta):
+    """A time left as plain words: '2d 3h', '5h 10m' or '45m'."""
+    seconds = int(delta.total_seconds())
+    if seconds <= 0:
+        return "0m"
+    days, rest = divmod(seconds, 86400)
+    hours, rest = divmod(rest, 3600)
+    minutes = rest // 60
+    if days:
+        return "%dd %dh" % (days, hours)
+    if hours:
+        return "%dh %dm" % (hours, minutes)
+    return "%dm" % minutes
+
+
+def sla_due_times(ticket):
+    """(first reply due, fix due) as datetimes, from when the ticket
+    was made. Plain clock math from config.py — no AI here."""
+    created = _ticket_created_at(ticket)
+    if created is None:
+        return None, None
+    priority = ticket["priority"]
+    response_hours = config.SLA_FIRST_RESPONSE_HOURS.get(priority, 8)
+    resolve_hours = config.SLA_RESOLVE_HOURS.get(priority, 48)
+    return (
+        created + timedelta(hours=response_hours),
+        created + timedelta(hours=resolve_hours),
+    )
+
+
+def sla_info(ticket, now=None):
+    """Reply and fix timers for one ticket.
+
+    Returns the two due times, whether each one is missed, and a
+    short label for the list: 'Due in 3h', 'Overdue', or '' when the
+    ticket is already fixed. A fixed ticket is never overdue.
+    """
+    now = now or datetime.now()
+    response_due, resolve_due = sla_due_times(ticket)
+    info = {
+        "first_response_due": response_due,
+        "resolve_due": resolve_due,
+        "response_overdue": False,
+        "resolve_overdue": False,
+        "overdue": False,
+        "due_text": "",
+    }
+    if response_due is None:
+        return info
+    done = ticket["status"] in ("Resolved", "Closed")
+    first_response_at = None
+    if _has_key(ticket, "first_response_at"):
+        first_response_at = _parse_datetime(ticket["first_response_at"])
+    if not done:
+        if first_response_at is None and now > response_due:
+            info["response_overdue"] = True
+        if now > resolve_due:
+            info["resolve_overdue"] = True
+    info["overdue"] = info["response_overdue"] or info["resolve_overdue"]
+    if done:
+        info["due_text"] = ""
+    elif info["overdue"]:
+        info["due_text"] = "Overdue"
+    else:
+        next_due = resolve_due if first_response_at else response_due
+        info["due_text"] = "Due in " + _format_wait(next_due - now)
+    return info
+
+
+def record_first_response(db, bid, ticket_id):
+    """Mark the first reply time on a ticket, if it has none yet.
+
+    Only runs when the ticket_replies table exists — replies belong
+    to another team, so this checks first and does nothing when
+    their table is not there yet. The replies team calls this when
+    a staff reply is saved. Returns True when the time was set.
+    """
+    table = db.execute(
+        "SELECT name FROM sqlite_master"
+        " WHERE type = 'table' AND name = 'ticket_replies'"
+    ).fetchone()
+    if table is None:
+        return False
+    ticket = db.execute(
+        "SELECT first_response_at FROM tickets"
+        " WHERE id = ? AND business_id = ?",
+        (ticket_id, bid),
+    ).fetchone()
+    if ticket is None or ticket["first_response_at"]:
+        return False
+    db.execute(
+        "UPDATE tickets SET first_response_at = ?"
+        " WHERE id = ? AND business_id = ?",
+        (datetime.now().isoformat(), ticket_id, bid),
+    )
+    db.commit()
+    return True
+
+
+def format_minutes(minutes):
+    """Minutes as plain words: 90 becomes '1h 30m'."""
+    minutes = int(minutes or 0)
+    hours, mins = divmod(minutes, 60)
+    return "%dh %dm" % (hours, mins)
+
+
+@app.route("/tickets/<int:ticket_id>/tags/add", methods=["POST"])
+@login_required
+def add_tag(ticket_id):
+    tag = request.form.get("tag", "").strip()
+    db = get_db()
+    bid = current_business_id()
+    if _staff_ticket(db, ticket_id, bid) is None:
+        flash("That ticket was not found.")
+        return redirect(url_for("tickets"))
+    if not tag:
+        flash("Type a tag first.")
+        return redirect(url_for("ticket_detail", ticket_id=ticket_id))
+    existing = db.execute(
+        "SELECT id FROM ticket_tags"
+        " WHERE business_id = ? AND ticket_id = ? AND tag = ?",
+        (bid, ticket_id, tag),
+    ).fetchone()
+    if existing is None:
+        db.execute(
+            "INSERT INTO ticket_tags (business_id, ticket_id, tag)"
+            " VALUES (?, ?, ?)",
+            (bid, ticket_id, tag),
+        )
+        db.commit()
+    return redirect(url_for("ticket_detail", ticket_id=ticket_id))
+
+
+@app.route("/tickets/<int:ticket_id>/tags/remove", methods=["POST"])
+@login_required
+def remove_tag(ticket_id):
+    tag = request.form.get("tag", "").strip()
+    db = get_db()
+    bid = current_business_id()
+    if _staff_ticket(db, ticket_id, bid) is None:
+        flash("That ticket was not found.")
+        return redirect(url_for("tickets"))
+    db.execute(
+        "DELETE FROM ticket_tags"
+        " WHERE business_id = ? AND ticket_id = ? AND tag = ?",
+        (bid, ticket_id, tag),
+    )
+    db.commit()
+    return redirect(url_for("ticket_detail", ticket_id=ticket_id))
+
+
+@app.route("/tickets/<int:ticket_id>/time/add", methods=["POST"])
+@login_required
+def add_time_entry(ticket_id):
+    """Log time spent on a ticket. Only logged-in team members can
+    add time — there is no customer login in this product, so every
+    login here is a staff login."""
+    db = get_db()
+    bid = current_business_id()
+    if _staff_ticket(db, ticket_id, bid) is None:
+        flash("That ticket was not found.")
+        return redirect(url_for("tickets"))
+    try:
+        minutes = int(request.form.get("minutes", ""))
+    except (TypeError, ValueError):
+        minutes = 0
+    note = request.form.get("note", "").strip()
+    if minutes <= 0:
+        flash("Enter how many minutes you spent, more than 0.")
+        return redirect(url_for("ticket_detail", ticket_id=ticket_id))
+    db.execute(
+        "INSERT INTO time_entries"
+        " (business_id, ticket_id, user_id, minutes, note, entry_date)"
+        " VALUES (?, ?, ?, ?, ?, ?)",
+        (bid, ticket_id, session["user_id"], minutes,
+         note or None, date.today().isoformat()),
+    )
+    db.commit()
+    return redirect(url_for("ticket_detail", ticket_id=ticket_id))
 
 
 # No database work happens at import time. The tables are created

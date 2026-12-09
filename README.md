@@ -1,6 +1,6 @@
-# Help Desk Ticket System
+# TicketTidy
 
-A real help desk product for small businesses, built by Melanie Kennon.
+Tickets, kept tidy — a simple help desk for small businesses, built by Melanie Kennon.
 
 Each business signs up for its own workspace — business name plus
 an account — and only sees **its own** tickets, customers, staff
@@ -191,7 +191,7 @@ single-business database migrates with all its data kept.
 
 ## Resume bullet
 
-> Help Desk Ticket System — real multi-business help desk product
+> TicketTidy — real multi-business help desk product
 > in Flask, with Turso in production and SQLite locally. Each
 > business signs up for its own workspace and only sees its own
 > tickets, customers and staff; added a dashboard with ticket

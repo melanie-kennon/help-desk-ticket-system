@@ -1,5 +1,5 @@
 """
-Help Desk Ticket System — a real help desk product for small businesses.
+TicketTidy — tickets, kept tidy. A simple help desk for small businesses.
 Built by Melanie Kennon.
 
 What it does:
@@ -56,7 +56,7 @@ app = Flask(__name__)
 # It comes from the SECRET_KEY setting on the host. The fallback is only
 # for running it on Melanie's own computer.
 app.secret_key = os.environ.get(
-    "SECRET_KEY", "helpdesk-ticket-dev-key-change-this-before-going-live"
+    "SECRET_KEY", "tickettidy-dev-key-change-this-before-going-live"
 )
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 DB_PATH = os.path.join(BASE_DIR, "helpdesk.db")
@@ -1015,10 +1015,10 @@ def export_excel():
              row["staff_name"], row["category"], row["priority"],
              row["status"], row["created_date"]]
         )
-    path = os.path.join(BASE_DIR, "helpdesk-report.xlsx")
+    path = os.path.join(BASE_DIR, "tickettidy-report.xlsx")
     wb.save(path)
     return send_file(
-        path, as_attachment=True, download_name="helpdesk-report.xlsx"
+        path, as_attachment=True, download_name="tickettidy-report.xlsx"
     )
 
 

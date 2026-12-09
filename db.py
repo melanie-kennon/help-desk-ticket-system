@@ -1,4 +1,4 @@
-"""Database connections for the Help Desk Ticket System.
+"""Database connections for TicketTidy.
 
 Local work uses a plain SQLite file, exactly like before. When the
 two environment variables below are set (on Render), the app talks
@@ -12,7 +12,7 @@ Environment variables (set them in the Render dashboard; never
 put the token in the repo, in a file, or in a chat message):
 
 - TURSO_DATABASE_URL — the database URL, like
-  libsql://help-desk-ticket-system-melanie-kennon.aws-us-east-1.turso.io
+  libsql://tickettidy-melanie-kennon.aws-us-east-1.turso.io
 - TURSO_AUTH_TOKEN — a database token, Read & Write, never expiring.
 
 If either one is missing, the app falls back to the local SQLite

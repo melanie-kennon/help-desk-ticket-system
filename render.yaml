@@ -1,9 +1,9 @@
-# Render deploy settings for the Help Desk Ticket System.
+# Render deploy settings for TicketTidy.
 # Nothing here deploys anything by itself — it only tells Render
 # how to run the app when Melanie creates the service.
 services:
   - type: web
-    name: help-desk-ticket-system
+    name: ticket-tidy
     env: python
     plan: free
     buildCommand: pip install -r requirements.txt

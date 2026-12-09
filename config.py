@@ -1,4 +1,4 @@
-"""Settings for the Help Desk Ticket System.
+"""Settings for TicketTidy.
 
 Billing is config only — no Stripe product, price, or key is
 created here, and no secret is ever written in this file. The

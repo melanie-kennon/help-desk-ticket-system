@@ -3,13 +3,14 @@
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title>{% block title %}Help Desk Ticket System{% endblock %}</title>
+  <title>{% block title %}TicketTidy{% endblock %}</title>
   <link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}">
   <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.1/dist/chart.umd.min.js"></script>
 </head>
 <body>
   <header>
-    <h1>Help Desk Ticket System</h1>
+    <h1>TicketTidy</h1>
+    <p class="tagline">Tickets, kept tidy &mdash; a simple help desk for small businesses.</p>
     {% if current_user %}
     <span class="user-bar">Hello, {{ current_user["name"] }}{% if current_business %} &mdash; {{ current_business["name"] }}{% endif %} &nbsp;|&nbsp; <a href="{{ url_for('logout') }}">Log out</a></span>
     <nav>
@@ -39,7 +40,7 @@
     {% block content %}{% endblock %}
   </main>
   <footer>
-    <p>Help Desk Ticket System &mdash; Built by Melanie Kennon.</p>
+    <p>TicketTidy &mdash; Tickets, kept tidy. Built by Melanie Kennon.</p>
   </footer>
 </body>
 </html>

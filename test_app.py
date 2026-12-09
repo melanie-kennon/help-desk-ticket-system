@@ -1,4 +1,4 @@
-"""Automatic tests for the Help Desk Ticket System.
+"""Automatic tests for TicketTidy.
 
 Run with:  python3 test_app.py
 Uses a temporary database, so it never touches the real helpdesk.db.
@@ -46,7 +46,7 @@ def db():
     return conn
 
 
-print("Testing Help Desk Ticket System...")
+print("Testing TicketTidy...")
 
 # 1. Not logged in: every business page redirects to login.
 for path in ["/dashboard", "/tickets", "/tickets/new", "/tickets/1",

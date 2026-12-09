@@ -73,6 +73,13 @@ staff, and change their status until they are done.
 - **Merge and link tickets** — merge a duplicate into another
   ticket (its replies, files, tags and time move over, and it stays
   closed), or link related tickets together.
+- **Knowledge base** — staff write help articles, grouped by
+  topic, and publish them. Anyone can read the published articles
+  on the business's public help page, search them by words, and
+  staff can drop a link to one into a ticket reply in one click.
+  Drafts stay private to staff, and one business never sees
+  another business's articles. The articles are plain written
+  help — no AI anywhere.
 - **Reports page** — tickets by status, agent, customer and
   category; average first response and resolution times; a
   satisfaction summary (happy / okay / unhappy counts and an
@@ -189,8 +196,8 @@ and run it again.
   dashboard, tickets, ticket detail, replies and internal notes,
   canned replies, customer portal and ratings, SLA timers, tags,
   time tracking, simple rules, file attachments, merge and links,
-  reports, custom fields, notifications, customers, staff, team,
-  billing, Excel export
+  reports, custom fields, notifications, knowledge base, customers,
+  staff, team, billing, Excel export
 - `db.py` — database connections: Turso when the two Turso
   settings are set, otherwise local SQLite
 - `config.py` — billing settings: plan name, monthly price,
@@ -202,7 +209,9 @@ and run it again.
   `team.html`, `billing.html`, `admin.html`, `admin_business.html`,
   `canned.html`, `rules.html`, `reports.html`, `fields.html`,
   `custom_field_inputs.html`, `notifications.html`,
-  `portal_login.html`, `portal.html`, `portal_ticket.html`
+  `portal_login.html`, `portal.html`, `portal_ticket.html`,
+  `articles.html`, `article_edit.html`, `help_list.html`,
+  `help_article.html`
 - `static/style.css` — the look of the site
 - `requirements.txt` — Flask 3.1.0, openpyxl 3.1.2, libsql 0.1.11,
   gunicorn 23.0.0
@@ -223,6 +232,10 @@ and run it again.
 - `test_integration.py` — the wiring between the feature groups:
   notification fan-out, reply notifications, first-reply timer
   from a real staff reply, and reports reading real ratings
+- `test_kb.py` — knowledge base tests: staff article CRUD,
+  publish/unpublish, public read and search, draft invisibility,
+  cross-business blocking, the article picker on tickets, and
+  portal customers reading published articles
 
 ## Tests
 
@@ -237,6 +250,7 @@ python3 test_power.py
 python3 test_sla.py
 python3 test_reports.py
 python3 test_integration.py
+python3 test_kb.py
 ```
 
 They test: registering a new business (business row, 30-day trial,

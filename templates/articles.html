@@ -1,0 +1,45 @@
+{% extends "base.html" %}
+{% block title %}Help Articles — TicketTidy{% endblock %}
+{% block content %}
+<h2>Help Articles</h2>
+<p>Write help once, so customers can find the answer themselves. Published articles show on your public help page. Drafts stay private to staff.</p>
+
+<h3>Add an article</h3>
+<form method="post" action="{{ url_for('add_article') }}">
+  <input type="text" name="title" placeholder="Title" required><br>
+  <input type="text" name="category" placeholder="Topic (for example: Getting started)"><br>
+  <textarea name="body" rows="8" cols="60" placeholder="Write the help here, step by step..." required></textarea><br>
+  <label><input type="checkbox" name="is_published" value="1"> Publish it now</label><br>
+  <button type="submit">Add article</button>
+</form>
+
+{% if articles %}
+<table>
+  <tr><th>Title</th><th>Topic</th><th>Status</th><th></th></tr>
+  {% for a in articles %}
+  <tr>
+    <td>{{ a["title"] }}</td>
+    <td>{{ a["category"] }}</td>
+    <td>{% if a["is_published"] %}Published{% else %}Draft{% endif %}</td>
+    <td>
+      <a href="{{ url_for('edit_article', article_id=a['id']) }}">Edit</a>
+      {% if a["is_published"] %}
+      <form method="post" action="{{ url_for('unpublish_article', article_id=a['id']) }}" style="display:inline">
+        <button type="submit">Unpublish</button>
+      </form>
+      {% else %}
+      <form method="post" action="{{ url_for('publish_article', article_id=a['id']) }}" style="display:inline">
+        <button type="submit">Publish</button>
+      </form>
+      {% endif %}
+      <form method="post" action="{{ url_for('delete_article', article_id=a['id']) }}" style="display:inline" onsubmit="return confirm('Delete this article?');">
+        <button type="submit" class="danger">Delete</button>
+      </form>
+    </td>
+  </tr>
+  {% endfor %}
+</table>
+{% else %}
+<p>No help articles yet.</p>
+{% endif %}
+{% endblock %}

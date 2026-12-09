@@ -34,6 +34,10 @@ What it does:
   a date range filter. Custom ticket fields (text, dropdown, date)
   your business defines itself. In-app notifications (no email)
   when a ticket is created, its status changes, or it is assigned.
+- Knowledge base: staff write help articles, grouped by topic,
+  and publish them. Anyone can read the published articles on the
+  business's public help page, and staff can drop a link to one
+  into a ticket reply. Drafts stay private to staff.
 
 How it works:
 - Plain Python + Flask. Turso in production when TURSO_DATABASE_URL
@@ -426,6 +430,22 @@ def init_db():
             FOREIGN KEY (business_id) REFERENCES businesses (id),
             FOREIGN KEY (ticket_id) REFERENCES tickets (id),
             FOREIGN KEY (user_id) REFERENCES users (id)
+        );
+        """
+    )
+    # Knowledge base tables (help articles)
+    db.executescript(
+        """
+        CREATE TABLE IF NOT EXISTS articles (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            business_id INTEGER NOT NULL,
+            title TEXT NOT NULL,
+            body TEXT NOT NULL,
+            category TEXT NOT NULL DEFAULT 'General',
+            is_published INTEGER NOT NULL DEFAULT 0,
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL,
+            FOREIGN KEY (business_id) REFERENCES businesses (id)
         );
         """
     )
@@ -1114,6 +1134,34 @@ def ticket_detail(ticket_id):
         ).fetchone()
         if chosen is not None:
             prefill = chosen["body"]
+    # A help article picked on the page comes back as ?article=<id>
+    # and fills the reply box with the article's title and link,
+    # so staff can point the customer at written help.
+    articles = db.execute(
+        "SELECT * FROM articles WHERE business_id = ? AND is_published = 1"
+        " ORDER BY category, title",
+        (bid,),
+    ).fetchall()
+    article_id = request.args.get("article", type=int)
+    if article_id:
+        chosen = db.execute(
+            "SELECT * FROM articles WHERE id = ? AND business_id = ?"
+            " AND is_published = 1",
+            (article_id, bid),
+        ).fetchone()
+        if chosen is not None:
+            prefill = (
+                "This help article may help: %s\n%s"
+                % (
+                    chosen["title"],
+                    url_for(
+                        "help_article",
+                        business_id=bid,
+                        article_id=chosen["id"],
+                        _external=True,
+                    ),
+                )
+            )
     attachments = db.execute(
         "SELECT * FROM ticket_attachments"
         " WHERE ticket_id = ? AND business_id = ? ORDER BY uploaded_at, id",
@@ -1186,6 +1234,7 @@ def ticket_detail(ticket_id):
         "ticket_detail.html", ticket=ticket, staff=staff, statuses=STATUSES,
         replies=replies, internal_notes=internal_notes, rating=rating,
         canned=canned, prefill=prefill, rating_labels=RATING_LABELS,
+        articles=articles,
         attachments=attachments, other_tickets=other_tickets,
         merged_target=merged_target, links=links,
         sla=sla_info(ticket), tags=tags, time_entries=time_entries,
@@ -1431,6 +1480,192 @@ def delete_canned_reply(canned_id):
     )
     db.commit()
     return redirect(url_for("canned_replies"))
+
+
+# ---------------------------------------------------------------------------
+# Knowledge base (help articles)
+# ---------------------------------------------------------------------------
+
+def _staff_article(db, article_id, bid):
+    """An article that belongs to this business, for staff pages."""
+    return db.execute(
+        "SELECT * FROM articles WHERE id = ? AND business_id = ?",
+        (article_id, bid),
+    ).fetchone()
+
+
+@app.route("/articles")
+@login_required
+def articles_list():
+    """Staff list of the business's help articles, drafts included."""
+    db = get_db()
+    rows = db.execute(
+        "SELECT * FROM articles WHERE business_id = ?"
+        " ORDER BY category, title",
+        (current_business_id(),),
+    ).fetchall()
+    return render_template("articles.html", articles=rows)
+
+
+@app.route("/articles/add", methods=["POST"])
+@login_required
+def add_article():
+    title = request.form.get("title", "").strip()
+    body = request.form.get("body", "").strip()
+    category = request.form.get("category", "").strip() or "General"
+    publish = 1 if request.form.get("is_published") == "1" else 0
+    if not title or not body:
+        flash("Give the article a title and some words.")
+        return redirect(url_for("articles_list"))
+    db = get_db()
+    now = datetime.now().isoformat()
+    db.execute(
+        "INSERT INTO articles (business_id, title, body, category,"
+        " is_published, created_at, updated_at)"
+        " VALUES (?, ?, ?, ?, ?, ?, ?)",
+        (current_business_id(), title, body, category, publish, now, now),
+    )
+    db.commit()
+    flash("Article saved.")
+    return redirect(url_for("articles_list"))
+
+
+@app.route("/articles/<int:article_id>/edit", methods=["GET", "POST"])
+@login_required
+def edit_article(article_id):
+    """Change a help article: title, words, topic, or whether it is
+    published. Only the business that owns it can open this page."""
+    db = get_db()
+    bid = current_business_id()
+    article = _staff_article(db, article_id, bid)
+    if article is None:
+        flash("That article was not found.")
+        return redirect(url_for("articles_list"))
+    if request.method == "POST":
+        title = request.form.get("title", "").strip()
+        body = request.form.get("body", "").strip()
+        category = request.form.get("category", "").strip() or "General"
+        publish = 1 if request.form.get("is_published") == "1" else 0
+        if not title or not body:
+            flash("Give the article a title and some words.")
+            return redirect(
+                url_for("edit_article", article_id=article_id)
+            )
+        db.execute(
+            "UPDATE articles SET title = ?, body = ?, category = ?,"
+            " is_published = ?, updated_at = ?"
+            " WHERE id = ? AND business_id = ?",
+            (title, body, category, publish,
+             datetime.now().isoformat(), article_id, bid),
+        )
+        db.commit()
+        flash("Article saved.")
+        return redirect(url_for("articles_list"))
+    return render_template("article_edit.html", article=article)
+
+
+@app.route("/articles/<int:article_id>/publish", methods=["POST"])
+@login_required
+def publish_article(article_id):
+    db = get_db()
+    db.execute(
+        "UPDATE articles SET is_published = 1, updated_at = ?"
+        " WHERE id = ? AND business_id = ?",
+        (datetime.now().isoformat(), article_id, current_business_id()),
+    )
+    db.commit()
+    return redirect(url_for("articles_list"))
+
+
+@app.route("/articles/<int:article_id>/unpublish", methods=["POST"])
+@login_required
+def unpublish_article(article_id):
+    db = get_db()
+    db.execute(
+        "UPDATE articles SET is_published = 0, updated_at = ?"
+        " WHERE id = ? AND business_id = ?",
+        (datetime.now().isoformat(), article_id, current_business_id()),
+    )
+    db.commit()
+    return redirect(url_for("articles_list"))
+
+
+@app.route("/articles/<int:article_id>/delete", methods=["POST"])
+@login_required
+def delete_article(article_id):
+    db = get_db()
+    db.execute(
+        "DELETE FROM articles WHERE id = ? AND business_id = ?",
+        (article_id, current_business_id()),
+    )
+    db.commit()
+    return redirect(url_for("articles_list"))
+
+
+def _public_business(db, business_id):
+    """A business by id, for the public help pages."""
+    return db.execute(
+        "SELECT * FROM businesses WHERE id = ?", (business_id,)
+    ).fetchone()
+
+
+def _published_articles(db, bid, search=""):
+    """Published articles for one business. A search matches every
+    word in the title, the words, or the topic."""
+    words = [word for word in search.split() if word]
+    sql = (
+        "SELECT * FROM articles WHERE business_id = ?"
+        " AND is_published = 1"
+    )
+    args = [bid]
+    for word in words:
+        like = "%%%s%%" % word
+        sql += " AND (title LIKE ? OR body LIKE ? OR category LIKE ?)"
+        args.extend([like, like, like])
+    sql += " ORDER BY category, title"
+    return db.execute(sql, args).fetchall()
+
+
+@app.route("/help/<int:business_id>")
+def help_list(business_id):
+    """The business's public help page: published articles only,
+    grouped by topic, with a word search. No login needed."""
+    db = get_db()
+    business = _public_business(db, business_id)
+    if business is None:
+        flash("That help page was not found.")
+        return redirect(url_for("index"))
+    search = request.args.get("q", "").strip()
+    articles = _published_articles(db, business_id, search)
+    grouped = {}
+    for article in articles:
+        grouped.setdefault(article["category"], []).append(article)
+    return render_template(
+        "help_list.html", business=business, grouped=grouped,
+        search=search,
+    )
+
+
+@app.route("/help/<int:business_id>/<int:article_id>")
+def help_article(business_id, article_id):
+    """Read one published article. Drafts, and other businesses'
+    articles, are never shown here."""
+    db = get_db()
+    business = _public_business(db, business_id)
+    if business is None:
+        flash("That help page was not found.")
+        return redirect(url_for("index"))
+    article = db.execute(
+        "SELECT * FROM articles WHERE id = ? AND business_id = ?"
+        " AND is_published = 1",
+        (article_id, business_id),
+    ).fetchone()
+    if article is None:
+        flash("That article was not found.")
+        return redirect(url_for("help_list", business_id=business_id))
+    return render_template(
+        "help_article.html", business=business, article=article,
+    )
 
 
 @app.route("/portal/login", methods=["GET", "POST"])

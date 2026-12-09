@@ -46,6 +46,16 @@
   <button type="submit">Use canned reply</button>
 </form>
 {% endif %}
+{% if articles %}
+<form method="get" action="{{ url_for('ticket_detail', ticket_id=ticket['id']) }}">
+  <select name="article">
+    {% for a in articles %}
+    <option value="{{ a['id'] }}">{{ a["title"] }}</option>
+    {% endfor %}
+  </select>
+  <button type="submit">Add help article to reply</button>
+</form>
+{% endif %}
 <form method="post" action="{{ url_for('add_reply', ticket_id=ticket['id']) }}">
   <textarea name="body" rows="4" cols="60" placeholder="Write a reply to the customer...">{{ prefill }}</textarea><br>
   <button type="submit">Send reply</button>

@@ -1,0 +1,28 @@
+{% extends "base.html" %}
+{% block title %}Help center — {{ business["name"] }} — TicketTidy{% endblock %}
+{% block content %}
+<h2>{{ business["name"] }} — Help center</h2>
+<p>Find an answer before you open a ticket.</p>
+
+<form method="get" action="{{ url_for('help_list', business_id=business['id']) }}">
+  <input type="text" name="q" value="{{ search }}" placeholder="Search help articles...">
+  <button type="submit">Search</button>
+</form>
+
+{% if search %}
+<p>Showing results for "{{ search }}". <a href="{{ url_for('help_list', business_id=business['id']) }}">Show all</a></p>
+{% endif %}
+
+{% if grouped %}
+{% for topic, items in grouped.items() %}
+<h3>{{ topic }}</h3>
+<ul>
+  {% for a in items %}
+  <li><a href="{{ url_for('help_article', business_id=business['id'], article_id=a['id']) }}">{{ a["title"] }}</a></li>
+  {% endfor %}
+</ul>
+{% endfor %}
+{% else %}
+<p>No help articles yet{% if search %} matching "{{ search }}"{% endif %}.</p>
+{% endif %}
+{% endblock %}

@@ -2,7 +2,7 @@
 {% block title %}My tickets — TicketTidy{% endblock %}
 {% block content %}
 <h2>Hello, {{ customer["name"] }}</h2>
-<p>Your tickets with {{ business["name"] }}. &nbsp;|&nbsp; <a href="{{ url_for('portal_logout') }}">Log out</a></p>
+<p>Your tickets with {{ business["name"] }}. &nbsp;|&nbsp; <a href="{{ url_for('help_list', business_id=business['id']) }}">Help center</a> &nbsp;|&nbsp; <a href="{{ url_for('portal_logout') }}">Log out</a></p>
 
 {% if tickets %}
 <table>

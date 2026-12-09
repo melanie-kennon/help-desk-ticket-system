@@ -39,7 +39,7 @@ How it works:
 
 import os
 import secrets
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta
 from functools import wraps
 
 from flask import (
@@ -47,6 +47,7 @@ from flask import (
     request, send_file, session, url_for,
 )
 from werkzeug.security import check_password_hash, generate_password_hash
+from werkzeug.utils import secure_filename
 
 import config
 import db as dbmod
@@ -73,6 +74,14 @@ OWNER_DEMO_PASSWORD = "admin123"
 CATEGORIES = ["Hardware", "Software", "Network", "Account", "Other"]
 PRIORITIES = ["Low", "Medium", "High", "Urgent"]
 STATUSES = ["Open", "In Progress", "Waiting", "Resolved", "Closed"]
+
+# File attachments: files larger than this are refused, and only
+# these file types are allowed.
+MAX_ATTACHMENT_BYTES = 5 * 1024 * 1024
+ALLOWED_ATTACHMENT_EXTENSIONS = {
+    "png", "jpg", "jpeg", "gif", "pdf", "txt", "csv", "xlsx", "docx", "zip",
+}
+RULE_ACTIONS = ["assign", "priority", "tag"]
 
 
 def demo_logins_enabled():
@@ -143,6 +152,8 @@ def migrate_old_db(db):
             db.execute(
                 "ALTER TABLE %s ADD COLUMN business_id INTEGER" % table
             )
+    if "merged_into_id" not in _table_columns(db, "tickets"):
+        db.execute("ALTER TABLE tickets ADD COLUMN merged_into_id INTEGER")
     biz_cols = _table_columns(db, "businesses")
     for col, ddl in (
         ("plan", "TEXT NOT NULL DEFAULT 'trial'"),
@@ -233,6 +244,7 @@ def init_db():
             priority TEXT NOT NULL,
             status TEXT NOT NULL,
             created_date TEXT NOT NULL,
+            merged_into_id INTEGER,
             FOREIGN KEY (business_id) REFERENCES businesses (id),
             FOREIGN KEY (user_id) REFERENCES users (id),
             FOREIGN KEY (customer_id) REFERENCES customers (id),
@@ -241,6 +253,43 @@ def init_db():
         """
     )
     migrate_old_db(db)
+    # Power tables (rules, attachments, links)
+    db.executescript(
+        """
+        CREATE TABLE IF NOT EXISTS automation_rules (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            business_id INTEGER NOT NULL,
+            name TEXT NOT NULL,
+            keyword TEXT NOT NULL,
+            action TEXT NOT NULL,
+            action_value TEXT NOT NULL,
+            is_active INTEGER NOT NULL DEFAULT 1,
+            FOREIGN KEY (business_id) REFERENCES businesses (id)
+        );
+        CREATE TABLE IF NOT EXISTS ticket_attachments (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            business_id INTEGER NOT NULL,
+            ticket_id INTEGER NOT NULL,
+            user_id INTEGER NOT NULL,
+            filename TEXT NOT NULL,
+            stored_name TEXT NOT NULL,
+            size_bytes INTEGER NOT NULL,
+            uploaded_at TEXT NOT NULL,
+            FOREIGN KEY (business_id) REFERENCES businesses (id),
+            FOREIGN KEY (ticket_id) REFERENCES tickets (id)
+        );
+        CREATE TABLE IF NOT EXISTS ticket_links (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            business_id INTEGER NOT NULL,
+            ticket_a_id INTEGER NOT NULL,
+            ticket_b_id INTEGER NOT NULL,
+            relation TEXT NOT NULL DEFAULT 'related',
+            FOREIGN KEY (business_id) REFERENCES businesses (id),
+            FOREIGN KEY (ticket_a_id) REFERENCES tickets (id),
+            FOREIGN KEY (ticket_b_id) REFERENCES tickets (id)
+        );
+        """
+    )
     if demo_logins_enabled():
         if db.execute("SELECT COUNT(*) FROM businesses").fetchone()[0] == 0:
             seed_data(db)
@@ -763,6 +812,9 @@ def new_ticket():
             (bid, uid, title, description, customer_id, staff_id,
              category, priority, date.today().isoformat()),
         )
+        # Simple rules run on every new ticket (see
+        # apply_automation_rules below).
+        apply_automation_rules(db, bid, cur.lastrowid, title, description)
         db.commit()
         return redirect(url_for("ticket_detail", ticket_id=cur.lastrowid))
     customers = db.execute(
@@ -800,8 +852,45 @@ def ticket_detail(ticket_id):
         "SELECT * FROM staff WHERE business_id = ? ORDER BY name",
         (bid,),
     ).fetchall()
+    attachments = db.execute(
+        "SELECT * FROM ticket_attachments"
+        " WHERE ticket_id = ? AND business_id = ? ORDER BY uploaded_at, id",
+        (ticket_id, bid),
+    ).fetchall()
+    other_tickets = db.execute(
+        "SELECT id, title, status FROM tickets"
+        " WHERE business_id = ? AND id != ? AND merged_into_id IS NULL"
+        " ORDER BY created_date DESC, id DESC",
+        (bid, ticket_id),
+    ).fetchall()
+    merged_target = None
+    if ticket["merged_into_id"] is not None:
+        merged_target = db.execute(
+            "SELECT id, title FROM tickets WHERE id = ? AND business_id = ?",
+            (ticket["merged_into_id"], bid),
+        ).fetchone()
+    # Links in either direction, with the other ticket's title.
+    links = []
+    for link in db.execute(
+        "SELECT * FROM ticket_links WHERE business_id = ?"
+        " AND (ticket_a_id = ? OR ticket_b_id = ?)",
+        (bid, ticket_id, ticket_id),
+    ).fetchall():
+        other_id = (
+            link["ticket_b_id"]
+            if link["ticket_a_id"] == ticket_id
+            else link["ticket_a_id"]
+        )
+        other = db.execute(
+            "SELECT id, title FROM tickets WHERE id = ? AND business_id = ?",
+            (other_id, bid),
+        ).fetchone()
+        if other is not None:
+            links.append((link, other))
     return render_template(
         "ticket_detail.html", ticket=ticket, staff=staff, statuses=STATUSES,
+        attachments=attachments, other_tickets=other_tickets,
+        merged_target=merged_target, links=links,
     )
 
 
@@ -813,9 +902,24 @@ def change_status(ticket_id):
         flash("That is not a valid status.")
         return redirect(url_for("ticket_detail", ticket_id=ticket_id))
     db = get_db()
+    bid = current_business_id()
+    ticket = db.execute(
+        "SELECT merged_into_id FROM tickets WHERE id = ? AND business_id = ?",
+        (ticket_id, bid),
+    ).fetchone()
+    if ticket is None:
+        flash("That ticket was not found.")
+        return redirect(url_for("tickets"))
+    # A ticket that was merged into another ticket stays closed.
+    if ticket["merged_into_id"] is not None and new_status != "Closed":
+        flash(
+            "This ticket was merged into ticket #%d and cannot be"
+            " reopened." % ticket["merged_into_id"]
+        )
+        return redirect(url_for("ticket_detail", ticket_id=ticket_id))
     db.execute(
         "UPDATE tickets SET status = ? WHERE id = ? AND business_id = ?",
-        (new_status, ticket_id, current_business_id()),
+        (new_status, ticket_id, bid),
     )
     db.commit()
     return redirect(url_for("ticket_detail", ticket_id=ticket_id))
@@ -919,6 +1023,390 @@ def add_staff():
     )
     db.commit()
     return redirect(url_for("staff_list"))
+
+
+# --- Automation rules, attachments, merge/link ---
+
+def _table_exists(db, table):
+    """True when a table exists in this database. Other teams own
+    ticket_replies, ticket_tags and time_entries, so they may not
+    exist here yet — every use of them checks first."""
+    return len(_table_columns(db, table)) > 0
+
+
+def apply_automation_rules(db, bid, ticket_id, title, description):
+    """Run this business's active simple rules on a new ticket.
+
+    A rule is a plain if-this-then-that trigger: if its keyword
+    appears anywhere in the ticket's title or description (any
+    case), apply its action. Rules run in the order they were
+    created. TicketTidy has no AI — these are simple rules only.
+    """
+    rules = db.execute(
+        "SELECT * FROM automation_rules WHERE business_id = ?"
+        " AND is_active = 1 ORDER BY id",
+        (bid,),
+    ).fetchall()
+    text = ((title or "") + " " + (description or "")).lower()
+    for rule in rules:
+        keyword = (rule["keyword"] or "").strip().lower()
+        if not keyword or keyword not in text:
+            continue
+        if rule["action"] == "assign":
+            # Only assign to a staff member in this business.
+            member = db.execute(
+                "SELECT id FROM staff WHERE id = ? AND business_id = ?",
+                (rule["action_value"], bid),
+            ).fetchone()
+            if member is not None:
+                db.execute(
+                    "UPDATE tickets SET staff_id = ?"
+                    " WHERE id = ? AND business_id = ?",
+                    (member["id"], ticket_id, bid),
+                )
+        elif rule["action"] == "priority":
+            if rule["action_value"] in PRIORITIES:
+                db.execute(
+                    "UPDATE tickets SET priority = ?"
+                    " WHERE id = ? AND business_id = ?",
+                    (rule["action_value"], ticket_id, bid),
+                )
+        elif rule["action"] == "tag":
+            # Tags belong to another team: only use the table if it
+            # is there, and only with the columns it actually has.
+            # If it is missing, the rule is skipped quietly.
+            cols = _table_columns(db, "ticket_tags")
+            if "ticket_id" in cols and "tag" in cols:
+                if "business_id" in cols:
+                    db.execute(
+                        "INSERT INTO ticket_tags"
+                        " (business_id, ticket_id, tag) VALUES (?, ?, ?)",
+                        (bid, ticket_id, rule["action_value"]),
+                    )
+                else:
+                    db.execute(
+                        "INSERT INTO ticket_tags (ticket_id, tag)"
+                        " VALUES (?, ?)",
+                        (ticket_id, rule["action_value"]),
+                    )
+
+
+@app.route("/rules")
+@login_required
+def rules_list():
+    """List this business's simple rules, and the form to add one."""
+    db = get_db()
+    bid = current_business_id()
+    rules = db.execute(
+        "SELECT * FROM automation_rules WHERE business_id = ? ORDER BY id",
+        (bid,),
+    ).fetchall()
+    staff = db.execute(
+        "SELECT * FROM staff WHERE business_id = ? ORDER BY name",
+        (bid,),
+    ).fetchall()
+    return render_template(
+        "rules.html", rules=rules, staff=staff, priorities=PRIORITIES,
+    )
+
+
+@app.route("/rules/add", methods=["POST"])
+@login_required
+def add_rule():
+    db = get_db()
+    bid = current_business_id()
+    name = request.form.get("name", "").strip()
+    keyword = request.form.get("keyword", "").strip()
+    action = request.form.get("action", "")
+    action_value = request.form.get("action_value", "").strip()
+    if not name or not keyword or not action_value:
+        flash("Give the rule a name, a keyword and a value.")
+        return redirect(url_for("rules_list"))
+    if action not in RULE_ACTIONS:
+        flash("That is not a valid rule action.")
+        return redirect(url_for("rules_list"))
+    if action == "assign":
+        member = db.execute(
+            "SELECT id FROM staff WHERE id = ? AND business_id = ?",
+            (action_value, bid),
+        ).fetchone()
+        if member is None:
+            flash("That staff member was not found.")
+            return redirect(url_for("rules_list"))
+    if action == "priority" and action_value not in PRIORITIES:
+        flash("That is not a valid priority.")
+        return redirect(url_for("rules_list"))
+    db.execute(
+        "INSERT INTO automation_rules"
+        " (business_id, name, keyword, action, action_value, is_active)"
+        " VALUES (?, ?, ?, ?, ?, 1)",
+        (bid, name, keyword, action, action_value),
+    )
+    db.commit()
+    return redirect(url_for("rules_list"))
+
+
+@app.route("/rules/<int:rule_id>/delete", methods=["POST"])
+@login_required
+def delete_rule(rule_id):
+    db = get_db()
+    db.execute(
+        "DELETE FROM automation_rules WHERE id = ? AND business_id = ?",
+        (rule_id, current_business_id()),
+    )
+    db.commit()
+    return redirect(url_for("rules_list"))
+
+
+@app.route("/rules/<int:rule_id>/toggle", methods=["POST"])
+@login_required
+def toggle_rule(rule_id):
+    db = get_db()
+    bid = current_business_id()
+    rule = db.execute(
+        "SELECT is_active FROM automation_rules"
+        " WHERE id = ? AND business_id = ?",
+        (rule_id, bid),
+    ).fetchone()
+    if rule is None:
+        flash("That rule was not found.")
+        return redirect(url_for("rules_list"))
+    db.execute(
+        "UPDATE automation_rules SET is_active = ?"
+        " WHERE id = ? AND business_id = ?",
+        (0 if rule["is_active"] else 1, rule_id, bid),
+    )
+    db.commit()
+    return redirect(url_for("rules_list"))
+
+
+def _attachment_path(bid, stored_name):
+    return os.path.join(BASE_DIR, "uploads", str(bid), stored_name)
+
+
+@app.route("/tickets/<int:ticket_id>/attachments", methods=["POST"])
+@login_required
+def upload_attachment(ticket_id):
+    """Save a file onto a ticket. Files are kept under
+    uploads/<business_id>/, and the file name is cleaned up and
+    given a random prefix so two files can never clash.
+
+    Note: on the free hosting plan the disk is temporary, so an
+    uploaded file can vanish when the app restarts or is redeployed.
+    """
+    db = get_db()
+    bid = current_business_id()
+    ticket = db.execute(
+        "SELECT id FROM tickets WHERE id = ? AND business_id = ?",
+        (ticket_id, bid),
+    ).fetchone()
+    if ticket is None:
+        flash("That ticket was not found.")
+        return redirect(url_for("tickets"))
+    upload = request.files.get("file")
+    if upload is None or not upload.filename:
+        flash("Choose a file to upload.")
+        return redirect(url_for("ticket_detail", ticket_id=ticket_id))
+    safe_name = secure_filename(upload.filename)
+    if not safe_name or "." not in safe_name:
+        flash("That file name is not allowed.")
+        return redirect(url_for("ticket_detail", ticket_id=ticket_id))
+    ext = safe_name.rsplit(".", 1)[1].lower()
+    if ext not in ALLOWED_ATTACHMENT_EXTENSIONS:
+        flash(
+            "That file type is not allowed. Allowed types: %s."
+            % ", ".join(sorted(ALLOWED_ATTACHMENT_EXTENSIONS))
+        )
+        return redirect(url_for("ticket_detail", ticket_id=ticket_id))
+    upload.seek(0, os.SEEK_END)
+    size = upload.tell()
+    upload.seek(0)
+    if size == 0:
+        flash("That file is empty.")
+        return redirect(url_for("ticket_detail", ticket_id=ticket_id))
+    if size > MAX_ATTACHMENT_BYTES:
+        flash("That file is too big. Files must be 5 MB or smaller.")
+        return redirect(url_for("ticket_detail", ticket_id=ticket_id))
+    stored_name = secrets.token_hex(8) + "_" + safe_name
+    folder = os.path.join(BASE_DIR, "uploads", str(bid))
+    os.makedirs(folder, exist_ok=True)
+    upload.save(_attachment_path(bid, stored_name))
+    db.execute(
+        "INSERT INTO ticket_attachments"
+        " (business_id, ticket_id, user_id, filename, stored_name,"
+        " size_bytes, uploaded_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+        (bid, ticket_id, session["user_id"], safe_name, stored_name,
+         size, datetime.now().isoformat()),
+    )
+    db.commit()
+    return redirect(url_for("ticket_detail", ticket_id=ticket_id))
+
+
+@app.route(
+    "/tickets/<int:ticket_id>/attachments/<int:attachment_id>/download"
+)
+@login_required
+def download_attachment(ticket_id, attachment_id):
+    """Send a file back. The attachment must belong to a ticket in
+    this business — another business's files are never served."""
+    db = get_db()
+    bid = current_business_id()
+    row = db.execute(
+        "SELECT * FROM ticket_attachments"
+        " WHERE id = ? AND ticket_id = ? AND business_id = ?",
+        (attachment_id, ticket_id, bid),
+    ).fetchone()
+    if row is None:
+        flash("That file was not found.")
+        return redirect(url_for("ticket_detail", ticket_id=ticket_id))
+    path = _attachment_path(bid, row["stored_name"])
+    if not os.path.isfile(path):
+        flash("That file is no longer on the server.")
+        return redirect(url_for("ticket_detail", ticket_id=ticket_id))
+    return send_file(path, as_attachment=True, download_name=row["filename"])
+
+
+@app.route(
+    "/tickets/<int:ticket_id>/attachments/<int:attachment_id>/delete",
+    methods=["POST"],
+)
+@login_required
+def delete_attachment(ticket_id, attachment_id):
+    db = get_db()
+    bid = current_business_id()
+    row = db.execute(
+        "SELECT * FROM ticket_attachments"
+        " WHERE id = ? AND ticket_id = ? AND business_id = ?",
+        (attachment_id, ticket_id, bid),
+    ).fetchone()
+    if row is None:
+        flash("That file was not found.")
+        return redirect(url_for("ticket_detail", ticket_id=ticket_id))
+    db.execute(
+        "DELETE FROM ticket_attachments"
+        " WHERE id = ? AND ticket_id = ? AND business_id = ?",
+        (attachment_id, ticket_id, bid),
+    )
+    db.commit()
+    try:
+        os.remove(_attachment_path(bid, row["stored_name"]))
+    except OSError:
+        pass
+    return redirect(url_for("ticket_detail", ticket_id=ticket_id))
+
+
+@app.route("/tickets/<int:ticket_id>/merge", methods=["POST"])
+@login_required
+def merge_ticket(ticket_id):
+    """Merge this ticket into another ticket in the same business.
+
+    The source ticket closes and points at the target, and its
+    replies, files, tags and time entries move to the target —
+    but only for the tables that exist here. Other teams own some
+    of those tables, so each one is checked first.
+    """
+    db = get_db()
+    bid = current_business_id()
+    target_id = request.form.get("target_id") or None
+    source = db.execute(
+        "SELECT * FROM tickets WHERE id = ? AND business_id = ?",
+        (ticket_id, bid),
+    ).fetchone()
+    if source is None:
+        flash("That ticket was not found.")
+        return redirect(url_for("tickets"))
+    if source["merged_into_id"] is not None:
+        flash("That ticket was already merged into another ticket.")
+        return redirect(url_for("ticket_detail", ticket_id=ticket_id))
+    target = None
+    if target_id:
+        target = db.execute(
+            "SELECT * FROM tickets WHERE id = ? AND business_id = ?",
+            (target_id, bid),
+        ).fetchone()
+    if target is None or target["id"] == ticket_id:
+        flash("Pick another ticket from your business to merge into.")
+        return redirect(url_for("ticket_detail", ticket_id=ticket_id))
+    if target["merged_into_id"] is not None:
+        flash("You cannot merge into a ticket that was itself merged.")
+        return redirect(url_for("ticket_detail", ticket_id=ticket_id))
+    for table in (
+        "ticket_replies", "ticket_attachments", "ticket_tags",
+        "time_entries",
+    ):
+        cols = _table_columns(db, table)
+        if "ticket_id" not in cols:
+            continue
+        if "business_id" in cols:
+            db.execute(
+                "UPDATE %s SET ticket_id = ? WHERE ticket_id = ?"
+                " AND business_id = ?" % table,
+                (target["id"], ticket_id, bid),
+            )
+        else:
+            db.execute(
+                "UPDATE %s SET ticket_id = ? WHERE ticket_id = ?" % table,
+                (target["id"], ticket_id),
+            )
+    db.execute(
+        "UPDATE tickets SET status = 'Closed', merged_into_id = ?"
+        " WHERE id = ? AND business_id = ?",
+        (target["id"], ticket_id, bid),
+    )
+    db.commit()
+    return redirect(url_for("ticket_detail", ticket_id=target["id"]))
+
+
+@app.route("/tickets/<int:ticket_id>/links/add", methods=["POST"])
+@login_required
+def add_ticket_link(ticket_id):
+    db = get_db()
+    bid = current_business_id()
+    other_id = request.form.get("other_id") or None
+    relation = request.form.get("relation", "").strip() or "related"
+    ticket = db.execute(
+        "SELECT id FROM tickets WHERE id = ? AND business_id = ?",
+        (ticket_id, bid),
+    ).fetchone()
+    other = None
+    if other_id:
+        other = db.execute(
+            "SELECT id FROM tickets WHERE id = ? AND business_id = ?",
+            (other_id, bid),
+        ).fetchone()
+    if ticket is None or other is None or other["id"] == ticket_id:
+        flash("Pick another ticket from your business to link to.")
+        return redirect(url_for("ticket_detail", ticket_id=ticket_id))
+    existing = db.execute(
+        "SELECT id FROM ticket_links WHERE business_id = ?"
+        " AND ((ticket_a_id = ? AND ticket_b_id = ?)"
+        " OR (ticket_a_id = ? AND ticket_b_id = ?))",
+        (bid, ticket_id, other["id"], other["id"], ticket_id),
+    ).fetchone()
+    if existing is None:
+        db.execute(
+            "INSERT INTO ticket_links"
+            " (business_id, ticket_a_id, ticket_b_id, relation)"
+            " VALUES (?, ?, ?, ?)",
+            (bid, ticket_id, other["id"], relation),
+        )
+        db.commit()
+    return redirect(url_for("ticket_detail", ticket_id=ticket_id))
+
+
+@app.route(
+    "/tickets/<int:ticket_id>/links/<int:link_id>/delete", methods=["POST"]
+)
+@login_required
+def delete_ticket_link(ticket_id, link_id):
+    db = get_db()
+    db.execute(
+        "DELETE FROM ticket_links WHERE id = ? AND business_id = ?"
+        " AND (ticket_a_id = ? OR ticket_b_id = ?)",
+        (link_id, current_business_id(), ticket_id, ticket_id),
+    )
+    db.commit()
+    return redirect(url_for("ticket_detail", ticket_id=ticket_id))
 
 
 # ---------------------------------------------------------------------------

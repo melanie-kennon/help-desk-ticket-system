@@ -1,0 +1,22 @@
+{% extends "base.html" %}
+{% block title %}My tickets — TicketTidy{% endblock %}
+{% block content %}
+<h2>Hello, {{ customer["name"] }}</h2>
+<p>Your tickets with {{ business["name"] }}. &nbsp;|&nbsp; <a href="{{ url_for('portal_logout') }}">Log out</a></p>
+
+{% if tickets %}
+<table>
+  <tr><th>Title</th><th>Status</th><th>Priority</th><th>Created</th></tr>
+  {% for ticket in tickets %}
+  <tr>
+    <td><a href="{{ url_for('portal_ticket', ticket_id=ticket['id']) }}">{{ ticket["title"] }}</a></td>
+    <td>{{ ticket["status"] }}</td>
+    <td>{{ ticket["priority"] }}</td>
+    <td>{{ ticket["created_date"] }}</td>
+  </tr>
+  {% endfor %}
+</table>
+{% else %}
+<p>No tickets yet.</p>
+{% endif %}
+{% endblock %}

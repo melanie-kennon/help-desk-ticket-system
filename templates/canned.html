@@ -1,0 +1,32 @@
+{% extends "base.html" %}
+{% block title %}Canned Replies — TicketTidy{% endblock %}
+{% block content %}
+<h2>Canned Replies</h2>
+<p>Saved replies you can drop into any ticket.</p>
+
+<h3>Add a canned reply</h3>
+<form method="post" action="{{ url_for('add_canned_reply') }}">
+  <input type="text" name="title" placeholder="Title" required><br>
+  <textarea name="body" rows="4" cols="60" placeholder="Reply text..." required></textarea><br>
+  <button type="submit">Add canned reply</button>
+</form>
+
+{% if canned %}
+<table>
+  <tr><th>Title</th><th>Reply</th><th></th></tr>
+  {% for c in canned %}
+  <tr>
+    <td>{{ c["title"] }}</td>
+    <td>{{ c["body"] }}</td>
+    <td>
+      <form method="post" action="{{ url_for('delete_canned_reply', canned_id=c['id']) }}" onsubmit="return confirm('Delete this canned reply?');">
+        <button type="submit" class="danger">Delete</button>
+      </form>
+    </td>
+  </tr>
+  {% endfor %}
+</table>
+{% else %}
+<p>No canned replies yet.</p>
+{% endif %}
+{% endblock %}

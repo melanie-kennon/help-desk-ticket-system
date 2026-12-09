@@ -7,3 +7,6 @@ screenshots/
 *.log
 .venv/
 helpdesk-report.xlsx
+
+# Generated export files from tests
+*.xlsx

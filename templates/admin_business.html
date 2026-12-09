@@ -1,0 +1,41 @@
+{% extends "base.html" %}
+{% block title %}{{ business["name"] }} — Owner Admin{% endblock %}
+{% block content %}
+<h2>{{ business["name"] }}</h2>
+<p>Plan: {{ business["plan"] }} &mdash; Trial ends: {{ business["trial_ends"] or "-" }} &mdash; Signed up: {{ business["created_date"] }}</p>
+<p><a href="{{ url_for('admin') }}">Back to all businesses</a></p>
+
+<h3>Users</h3>
+{% if users %}
+<table>
+  <tr><th>Name</th><th>Email</th></tr>
+  {% for user in users %}
+  <tr>
+    <td>{{ user["name"] }}</td>
+    <td>{{ user["email"] }}</td>
+  </tr>
+  {% endfor %}
+</table>
+{% else %}
+<p>No users.</p>
+{% endif %}
+
+<h3>Recent tickets</h3>
+{% if tickets %}
+<table>
+  <tr><th>Date</th><th>Title</th><th>Customer</th><th>Assigned To</th><th>Priority</th><th>Status</th></tr>
+  {% for ticket in tickets %}
+  <tr>
+    <td>{{ ticket["created_date"] }}</td>
+    <td>{{ ticket["title"] }}</td>
+    <td>{{ ticket["customer_name"] or "-" }}</td>
+    <td>{{ ticket["staff_name"] or "Unassigned" }}</td>
+    <td>{{ ticket["priority"] }}</td>
+    <td>{{ ticket["status"] }}</td>
+  </tr>
+  {% endfor %}
+</table>
+{% else %}
+<p>No tickets yet.</p>
+{% endif %}
+{% endblock %}

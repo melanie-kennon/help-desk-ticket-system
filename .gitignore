@@ -5,3 +5,5 @@ __pycache__/
 screenshots/
 .DS_Store
 *.log
+.venv/
+helpdesk-report.xlsx

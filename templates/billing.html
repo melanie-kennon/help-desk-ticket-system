@@ -1,0 +1,18 @@
+{% extends "base.html" %}
+{% block title %}Billing — Help Desk Ticket System{% endblock %}
+{% block content %}
+<h2>Billing</h2>
+
+{% if business %}
+<p><strong>{{ business["name"] }}</strong></p>
+<p>Plan: {{ plan_name }} &mdash; ${{ plan_price }} a month, after your free trial.</p>
+{% if business["plan"] == "trial" %}
+<p>Your free trial ends on {{ business["trial_ends"] }} ({{ trial_days }} days from when you signed up).</p>
+{% endif %}
+{% if payment_link %}
+<p><a href="{{ payment_link }}">Pay for the {{ plan_name }} plan</a></p>
+{% else %}
+<p>Payment setup is still in progress. You pay nothing while your trial runs — we will tell you here when payments are ready.</p>
+{% endif %}
+{% endif %}
+{% endblock %}

@@ -9,6 +9,13 @@ import sqlite3
 import sys
 import tempfile
 
+# These tests run against a local throwaway database, never Turso.
+os.environ.pop("TURSO_DATABASE_URL", None)
+os.environ.pop("TURSO_AUTH_TOKEN", None)
+# The demo account and sample tickets only exist when demo logins
+# are turned on for local testing.
+os.environ["ALLOW_DEMO_LOGINS"] = "1"
+
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 import app as app_module
@@ -19,7 +26,8 @@ tmp = tempfile.NamedTemporaryFile(suffix=".db", delete=False)
 tmp.close()
 app_module.DB_PATH = tmp.name
 app_module.app.config["TESTING"] = True
-app_module.init_db()
+with app_module.app.app_context():
+    app_module.init_db()
 
 client = app_module.app.test_client()
 passed = 0
@@ -112,8 +120,8 @@ row = conn.execute("SELECT status, staff_id FROM tickets WHERE id = ?", (new_id,
 check("status and staff are updated in the database", row["status"] == "In Progress" and row["staff_id"] == 3)
 conn.close()
 
-# 8. Register a brand-new user — they start empty (their own data only).
-r = client.post("/register", data={"name": "Test Owner", "email": "test@helpdesk.com", "password": "testpass1"}, follow_redirects=True)
+# 8. Register a brand-new business — they start empty (their own data only).
+r = client.post("/register", data={"business_name": "Test Business", "name": "Test Owner", "email": "test@helpdesk.com", "password": "testpass1"}, follow_redirects=True)
 check("new user registers and lands on dashboard", b"Dashboard" in r.data)
 check("new user sees 0 total tickets", r.data.count(b"card-value") >= 4)
 r = client.get("/tickets")
@@ -166,7 +174,7 @@ r = client.get("/dashboard")
 check("after logout, dashboard redirects to login", r.status_code == 302 and "/login" in r.headers["Location"])
 
 # 14. Duplicate email cannot register twice.
-r = client.post("/register", data={"name": "Copy", "email": "demo@helpdesk.com", "password": "anything1"}, follow_redirects=True)
+r = client.post("/register", data={"business_name": "Copy Business", "name": "Copy", "email": "demo@helpdesk.com", "password": "anything1"}, follow_redirects=True)
 check("registering with an existing email is refused", b"already exists" in r.data)
 
 os.unlink(tmp.name)

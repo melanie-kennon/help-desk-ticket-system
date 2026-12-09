@@ -1,0 +1,28 @@
+{% extends "base.html" %}
+{% block title %}Team — Help Desk Ticket System{% endblock %}
+{% block content %}
+<h2>Team</h2>
+<p>Everyone here can log in and work on your business's tickets. Only your business sees this list.</p>
+
+<h3>Add a team member</h3>
+<form method="post" action="{{ url_for('add_team_member') }}">
+  <input type="text" name="name" placeholder="Name" required>
+  <input type="email" name="email" placeholder="Email" required>
+  <input type="password" name="password" placeholder="Password (at least 6 characters)" required>
+  <button type="submit">Add team member</button>
+</form>
+
+{% if members %}
+<table>
+  <tr><th>Name</th><th>Email</th></tr>
+  {% for member in members %}
+  <tr>
+    <td>{{ member["name"] }}</td>
+    <td>{{ member["email"] }}</td>
+  </tr>
+  {% endfor %}
+</table>
+{% else %}
+<p>No team members yet.</p>
+{% endif %}
+{% endblock %}

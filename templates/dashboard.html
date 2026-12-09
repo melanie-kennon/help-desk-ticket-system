@@ -3,6 +3,12 @@
 {% block content %}
 <h2>Dashboard</h2>
 
+{% if business %}
+<p>Your help desk: <strong>{{ business["name"] }}</strong> &mdash;
+{% if business["plan"] == "trial" %}free trial, ends {{ business["trial_ends"] }}{% else %}{{ business["plan"] }} plan{% endif %}.
+<a href="{{ url_for('billing') }}">Billing</a></p>
+{% endif %}
+
 <div class="cards">
   <div class="card">
     <p class="card-label">Total Tickets</p>

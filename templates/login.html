@@ -12,10 +12,12 @@
     <button type="submit">Log in</button>
   </form>
   <p>No account yet? <a href="{{ url_for('register') }}">Create one</a>.</p>
+  {% if demo_logins_enabled %}
   <div class="demo-box">
     <strong>Try the demo account:</strong><br>
     Email: demo@helpdesk.com<br>
     Password: demo1234
   </div>
+  {% endif %}
 </div>
 {% endblock %}

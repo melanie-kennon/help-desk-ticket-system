@@ -1,0 +1,24 @@
+{% extends "base.html" %}
+{% block title %}Owner Admin — Help Desk Ticket System{% endblock %}
+{% block content %}
+<h2>Owner Admin</h2>
+<p>Every business on this product. Only the owner sees this page.</p>
+
+{% if businesses %}
+<table>
+  <tr><th>Business</th><th>Plan</th><th>Trial ends</th><th>Users</th><th>Tickets</th><th>Signed up</th></tr>
+  {% for business in businesses %}
+  <tr>
+    <td><a href="{{ url_for('admin_business', business_id=business['id']) }}">{{ business["name"] }}</a></td>
+    <td>{{ business["plan"] }}</td>
+    <td>{{ business["trial_ends"] or "-" }}</td>
+    <td>{{ business["user_count"] }}</td>
+    <td>{{ business["ticket_count"] }}</td>
+    <td>{{ business["created_date"] }}</td>
+  </tr>
+  {% endfor %}
+</table>
+{% else %}
+<p>No businesses yet.</p>
+{% endif %}
+{% endblock %}

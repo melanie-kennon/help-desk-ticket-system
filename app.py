@@ -1,14 +1,15 @@
 """
-Help Desk Ticket System
-========================
-A Flask website for a small help desk, with accounts.
+Help Desk Ticket System — a real help desk product for small businesses.
+Built by Melanie Kennon.
 
 What it does:
-- Register / log in / log out. Passwords are hashed with Werkzeug,
-  never stored as plain text.
-- Each account only sees its OWN tickets, customers and staff.
-  If you are not logged in, you cannot see any business pages —
-  you are sent to the login page.
+- Each business signs up for its own workspace (business name +
+  admin account). Users belong to a business. Tickets, customers,
+  staff, dashboard stats and Excel exports are strictly isolated
+  per business — a business never sees another business's data.
+- One owner account (Melanie only) can see and manage all
+  businesses from /admin. The owner password comes from the
+  ADMIN_PASSWORD setting on the host, never from this file.
 - Tickets: create a ticket (title, description, customer, category,
   priority, status), assign it to a staff member, change its status,
   search and filter by status, priority or category, view one ticket.
@@ -16,21 +17,29 @@ What it does:
   tickets by status chart and by category chart (Chart.js),
   recent tickets, and an alert for urgent open tickets.
 - Customers: add and list customers. Staff: add and list staff.
-- Reports: download this account's tickets as an Excel file.
+  Team: add more logins to your own business.
+- Billing: every new business gets a 30-day free trial, then the
+  Starter plan (see config.py). Billing is config only for now —
+  no Stripe product or key is created here.
+- Reports: download your business's tickets as an Excel file.
 
 How it works:
-- Plain Python + Flask + SQLite (no extra database to install).
-- The database file helpdesk.db is created automatically on the
-  first run, with a demo account and sample data, so you can
-  log in straight away and see the dashboard working.
+- Plain Python + Flask. Turso in production when TURSO_DATABASE_URL
+  and TURSO_AUTH_TOKEN are set, otherwise a local SQLite file
+  (helpdesk.db) created automatically on the first run.
+- Demo data (demo@helpdesk.com / demo1234, 14 sample tickets)
+  only exists for local testing, when ALLOW_DEMO_LOGINS=1. It is
+  never seeded on a live deploy, and it is removed if the flag
+  is off.
 - Run it with:  python3 app.py
   Then open:    http://127.0.0.1:5000
+  Local demo:   ALLOW_DEMO_LOGINS=1 python3 app.py
   Demo login:   demo@helpdesk.com / demo1234
 """
 
 import os
-import sqlite3
-from datetime import date
+import secrets
+from datetime import date, timedelta
 from functools import wraps
 
 from flask import (
@@ -39,27 +48,66 @@ from flask import (
 )
 from werkzeug.security import check_password_hash, generate_password_hash
 
+import config
+import db as dbmod
+
 app = Flask(__name__)
 # A real site on the internet needs a long random secret key kept private.
-# This is a local learning project, so a fixed development key is fine.
-app.secret_key = "helpdesk-ticket-dev-key-change-this-before-going-live"
+# It comes from the SECRET_KEY setting on the host. The fallback is only
+# for running it on Melanie's own computer.
+app.secret_key = os.environ.get(
+    "SECRET_KEY", "helpdesk-ticket-dev-key-change-this-before-going-live"
+)
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 DB_PATH = os.path.join(BASE_DIR, "helpdesk.db")
+
+# The owner (Melanie) account. It is a login name only — there is no
+# mailbox at this address. Businesses log in with their own email.
+OWNER_EMAIL = "admin@helpdesk-tickets.com"
+# Demo logins, local testing only. They are never used on a live site
+# unless ALLOW_DEMO_LOGINS=1 is set on the host.
+DEMO_EMAIL = "demo@helpdesk.com"
+DEMO_PASSWORD = "demo1234"
+OWNER_DEMO_PASSWORD = "admin123"
 
 CATEGORIES = ["Hardware", "Software", "Network", "Account", "Other"]
 PRIORITIES = ["Low", "Medium", "High", "Urgent"]
 STATUSES = ["Open", "In Progress", "Waiting", "Resolved", "Closed"]
 
 
+def demo_logins_enabled():
+    """True only when demo logins are turned on for local testing."""
+    return os.environ.get("ALLOW_DEMO_LOGINS") == "1"
+
+
 # ---------------------------------------------------------------------------
 # Database helpers
 # ---------------------------------------------------------------------------
 
+_db_ready = False
+
+
 def get_db():
     """Open a database connection for this request, or reuse the open one."""
     if "db" not in g:
-        g.db = sqlite3.connect(DB_PATH)
-        g.db.row_factory = sqlite3.Row
+        # Turso when TURSO_DATABASE_URL and TURSO_AUTH_TOKEN are set,
+        # otherwise the local SQLite file. See db.py.
+        g.db = dbmod.connect(DB_PATH)
+        # First use in this process: make sure the tables exist.
+        # This runs here, inside the worker that will use the
+        # connection — never at import time. The Turso client spins
+        # up a Rust tokio runtime when it is created, and a runtime
+        # made before gunicorn forks its workers deadlocks in the
+        # child: the worker hangs and never answers a request.
+        global _db_ready
+        if not _db_ready:
+            _db_ready = True
+            try:
+                init_db()
+                ensure_owner_access()
+            except Exception as exc:  # noqa: BLE001 - keep serving
+                _db_ready = False
+                print("warning: could not set up the database: %s" % (exc,))
     return g.db
 
 
@@ -70,36 +118,112 @@ def close_db(exception=None):
         db.close()
 
 
+def _table_columns(db, table):
+    rows = db.execute("PRAGMA table_info(%s)" % table).fetchall()
+    return {row["name"] for row in rows}
+
+
+def migrate_old_db(db):
+    """Bring a database made by the single-business version up to date.
+
+    Old databases have no businesses table and no business_id on
+    users, staff, customers or tickets. Each old user gets their own
+    business named after them, and their rows are pointed at it, so
+    nothing they made is lost and nothing leaks to anyone else.
+    """
+    users_cols = _table_columns(db, "users")
+    if "business_id" not in users_cols:
+        db.execute("ALTER TABLE users ADD COLUMN business_id INTEGER")
+    if "role" not in users_cols:
+        db.execute(
+            "ALTER TABLE users ADD COLUMN role TEXT NOT NULL DEFAULT 'member'"
+        )
+    for table in ("staff", "customers", "tickets"):
+        if "business_id" not in _table_columns(db, table):
+            db.execute(
+                "ALTER TABLE %s ADD COLUMN business_id INTEGER" % table
+            )
+    biz_cols = _table_columns(db, "businesses")
+    for col, ddl in (
+        ("plan", "TEXT NOT NULL DEFAULT 'trial'"),
+        ("trial_ends", "TEXT"),
+        ("subscription_status", "TEXT NOT NULL DEFAULT 'trial'"),
+        ("is_demo", "INTEGER NOT NULL DEFAULT 0"),
+    ):
+        if col not in biz_cols:
+            db.execute("ALTER TABLE businesses ADD COLUMN %s %s" % (col, ddl))
+    for user in db.execute(
+        "SELECT id, name FROM users WHERE role != 'owner'"
+        " AND business_id IS NULL"
+    ).fetchall():
+        trial_ends = (date.today() + timedelta(days=config.TRIAL_DAYS)).isoformat()
+        cur = db.execute(
+            "INSERT INTO businesses (name, plan, trial_ends,"
+            " subscription_status, is_demo, created_date)"
+            " VALUES (?, 'trial', ?, 'trial', 0, ?)",
+            ("%s's Help Desk" % user["name"], trial_ends,
+             date.today().isoformat()),
+        )
+        bid = cur.lastrowid
+        db.execute(
+            "UPDATE users SET business_id = ? WHERE id = ?",
+            (bid, user["id"]),
+        )
+        for table in ("staff", "customers", "tickets"):
+            db.execute(
+                "UPDATE %s SET business_id = ? WHERE user_id = ?"
+                " AND business_id IS NULL" % table,
+                (bid, user["id"]),
+            )
+    db.commit()
+
+
 def init_db():
-    """Create the tables and add the demo account + sample data if empty."""
-    db = sqlite3.connect(DB_PATH)
-    db.row_factory = sqlite3.Row
+    """Create the tables, migrate an old database, and seed demo data
+    for local testing only (never on a live deploy)."""
+    db = get_db()
     db.executescript(
         """
-        CREATE TABLE IF NOT EXISTS users (
+        CREATE TABLE IF NOT EXISTS businesses (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
             name TEXT NOT NULL,
+            plan TEXT NOT NULL DEFAULT 'trial',
+            trial_ends TEXT,
+            subscription_status TEXT NOT NULL DEFAULT 'trial',
+            is_demo INTEGER NOT NULL DEFAULT 0,
+            created_date TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS users (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            business_id INTEGER,
+            name TEXT NOT NULL,
             email TEXT NOT NULL UNIQUE,
-            password_hash TEXT NOT NULL
+            password_hash TEXT NOT NULL,
+            role TEXT NOT NULL DEFAULT 'member'
         );
         CREATE TABLE IF NOT EXISTS staff (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
+            business_id INTEGER NOT NULL,
             user_id INTEGER NOT NULL,
             name TEXT NOT NULL,
             email TEXT,
             role TEXT,
+            FOREIGN KEY (business_id) REFERENCES businesses (id),
             FOREIGN KEY (user_id) REFERENCES users (id)
         );
         CREATE TABLE IF NOT EXISTS customers (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
+            business_id INTEGER NOT NULL,
             user_id INTEGER NOT NULL,
             name TEXT NOT NULL,
             email TEXT,
             phone TEXT,
+            FOREIGN KEY (business_id) REFERENCES businesses (id),
             FOREIGN KEY (user_id) REFERENCES users (id)
         );
         CREATE TABLE IF NOT EXISTS tickets (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
+            business_id INTEGER NOT NULL,
             user_id INTEGER NOT NULL,
             title TEXT NOT NULL,
             description TEXT NOT NULL,
@@ -109,28 +233,41 @@ def init_db():
             priority TEXT NOT NULL,
             status TEXT NOT NULL,
             created_date TEXT NOT NULL,
+            FOREIGN KEY (business_id) REFERENCES businesses (id),
             FOREIGN KEY (user_id) REFERENCES users (id),
             FOREIGN KEY (customer_id) REFERENCES customers (id),
             FOREIGN KEY (staff_id) REFERENCES staff (id)
         );
         """
     )
-    if db.execute("SELECT COUNT(*) FROM users").fetchone()[0] == 0:
-        seed_data(db)
+    migrate_old_db(db)
+    if demo_logins_enabled():
+        if db.execute("SELECT COUNT(*) FROM businesses").fetchone()[0] == 0:
+            seed_data(db)
     db.commit()
-    db.close()
 
 
 def seed_data(db):
-    """Demo account + realistic sample data, so the dashboard works at once.
+    """Demo business + demo account + realistic sample data, so the
+    dashboard works at once for local testing.
 
-    Demo login: demo@helpdesk.com / demo1234
-    The password is stored as a hash, never as plain text.
+    Only runs when ALLOW_DEMO_LOGINS=1. Demo login:
+    demo@helpdesk.com / demo1234. The password is stored as a hash,
+    never as plain text.
     """
-    demo_hash = generate_password_hash("demo1234")
+    trial_ends = (date.today() + timedelta(days=config.TRIAL_DAYS)).isoformat()
     cur = db.execute(
-        "INSERT INTO users (name, email, password_hash) VALUES (?, ?, ?)",
-        ("Demo Help Desk", "demo@helpdesk.com", demo_hash),
+        "INSERT INTO businesses (name, plan, trial_ends,"
+        " subscription_status, is_demo, created_date)"
+        " VALUES (?, 'trial', ?, 'trial', 1, ?)",
+        ("Demo Help Desk", trial_ends, date.today().isoformat()),
+    )
+    business_id = cur.lastrowid
+    cur = db.execute(
+        "INSERT INTO users (business_id, name, email, password_hash, role)"
+        " VALUES (?, ?, ?, ?, 'member')",
+        (business_id, "Demo Help Desk", DEMO_EMAIL,
+         generate_password_hash(DEMO_PASSWORD)),
     )
     user_id = cur.lastrowid
 
@@ -142,8 +279,9 @@ def seed_data(db):
         ("Sam Carter", "sam.c@example.com", "Support Technician"),
     ]
     db.executemany(
-        "INSERT INTO staff (user_id, name, email, role) VALUES (?, ?, ?, ?)",
-        [(user_id,) + s for s in staff],
+        "INSERT INTO staff (business_id, user_id, name, email, role)"
+        " VALUES (?, ?, ?, ?, ?)",
+        [(business_id, user_id) + s for s in staff],
     )
 
     customers = [
@@ -155,8 +293,9 @@ def seed_data(db):
         ("Tom Baker", "tom.b@example.com", "336-555-0195"),
     ]
     db.executemany(
-        "INSERT INTO customers (user_id, name, email, phone) VALUES (?, ?, ?, ?)",
-        [(user_id,) + c for c in customers],
+        "INSERT INTO customers (business_id, user_id, name, email, phone)"
+        " VALUES (?, ?, ?, ?, ?)",
+        [(business_id, user_id) + c for c in customers],
     )
 
     # (title, description, customer_id, staff_id, category, priority, status, date)
@@ -177,16 +316,74 @@ def seed_data(db):
         ("Cannot log in to the shared drive", "User gets access denied when opening the shared drive.", 5, 2, "Network", "High", "Open", "2026-12-05"),
         ("Printer is out of ink", "Colour printer is out of ink and needs a new cartridge.", 6, 5, "Other", "Low", "Resolved", "2026-11-29"),
         ("App freezes when saving", "The stock app freezes every time a sale is saved.", 1, 3, "Software", "Urgent", "Resolved", "2026-12-03"),
-        ("Old laptop needs a new battery", "Battery only lasts 20 minutes and the laptop shuts down.", 2, 1, "Software", "High", "Closed", "2026-11-27"),
+        ("Old laptop needs a new battery", "Battery only lasts 20 minutes and the laptop shuts down.", 2, 1, "Hardware", "High", "Closed", "2026-11-27"),
     ]
-    # Fix the last ticket's category to keep the category mix honest:
-    # it is a hardware battery problem, so correct it below before insert.
-    tickets[-1] = ("Old laptop needs a new battery", "Battery only lasts 20 minutes and the laptop shuts down.", 2, 1, "Hardware", "High", "Closed", "2026-11-27")
     db.executemany(
-        "INSERT INTO tickets (user_id, title, description, customer_id, staff_id,"
-        " category, priority, status, created_date) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
-        [(user_id,) + t for t in tickets],
+        "INSERT INTO tickets (business_id, user_id, title, description,"
+        " customer_id, staff_id, category, priority, status, created_date)"
+        " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        [(business_id, user_id) + t for t in tickets],
     )
+
+
+def ensure_owner_access():
+    """Lock the product to Melanie only. Runs on first database use.
+
+    If ADMIN_PASSWORD is set, the owner account uses that password,
+    even when the database already exists, so changing the password
+    never needs the data wiped. Without it, the owner gets a random
+    password nobody knows — unless demo logins are turned on for
+    local testing, when the demo password is used. The demo account
+    and demo business are removed unless demo logins are turned on.
+    """
+    db = get_db()
+    owner_password = os.environ.get("ADMIN_PASSWORD")
+    demo = demo_logins_enabled()
+    if not owner_password and demo:
+        owner_password = OWNER_DEMO_PASSWORD
+    if not owner_password:
+        owner_password = secrets.token_urlsafe(32)
+    owner = db.execute(
+        "SELECT id FROM users WHERE email = ?", (OWNER_EMAIL,)
+    ).fetchone()
+    if owner is None:
+        db.execute(
+            "INSERT INTO users (business_id, name, email, password_hash, role)"
+            " VALUES (NULL, ?, ?, ?, 'owner')",
+            ("Melanie Kennon", OWNER_EMAIL,
+             generate_password_hash(owner_password)),
+        )
+    elif os.environ.get("ADMIN_PASSWORD") or demo:
+        # Only overwrite the password when one was given in the
+        # settings (or demo logins are on). A random password from
+        # an earlier boot is left alone.
+        db.execute(
+            "UPDATE users SET password_hash = ?, role = 'owner'"
+            " WHERE email = ?",
+            (generate_password_hash(owner_password), OWNER_EMAIL),
+        )
+    if not demo:
+        demo_user = db.execute(
+            "SELECT business_id FROM users WHERE email = ?", (DEMO_EMAIL,)
+        ).fetchone()
+        if demo_user is not None:
+            demo_bid = demo_user["business_id"]
+            db.execute("DELETE FROM users WHERE email = ?", (DEMO_EMAIL,))
+            if demo_bid:
+                db.execute(
+                    "DELETE FROM tickets WHERE business_id = ?", (demo_bid,)
+                )
+                db.execute(
+                    "DELETE FROM staff WHERE business_id = ?", (demo_bid,)
+                )
+                db.execute(
+                    "DELETE FROM customers WHERE business_id = ?", (demo_bid,)
+                )
+                db.execute(
+                    "DELETE FROM businesses WHERE id = ? AND is_demo = 1",
+                    (demo_bid,),
+                )
+    db.commit()
 
 
 # ---------------------------------------------------------------------------
@@ -194,36 +391,89 @@ def seed_data(db):
 # ---------------------------------------------------------------------------
 
 def login_required(view):
-    """Send anyone who is not logged in to the login page."""
+    """Send anyone who is not logged in to the login page.
+
+    Business pages are for business accounts only — the owner goes
+    to /admin instead.
+    """
     @wraps(view)
     def wrapped(*args, **kwargs):
         if "user_id" not in session:
+            return redirect(url_for("login"))
+        user = get_db().execute(
+            "SELECT role FROM users WHERE id = ?", (session["user_id"],)
+        ).fetchone()
+        if user is None:
+            session.clear()
+            return redirect(url_for("login"))
+        if user["role"] == "owner":
+            return redirect(url_for("admin"))
+        return view(*args, **kwargs)
+    return wrapped
+
+
+def admin_required(view):
+    """Only the owner (Melanie) can open owner pages. Business
+    accounts are ordinary workspace accounts, not system admins."""
+    @wraps(view)
+    def wrapped(*args, **kwargs):
+        if "user_id" not in session:
+            return redirect(url_for("login"))
+        user = get_db().execute(
+            "SELECT role FROM users WHERE id = ?", (session["user_id"],)
+        ).fetchone()
+        if user is None or user["role"] != "owner":
+            flash("Admins only.")
             return redirect(url_for("login"))
         return view(*args, **kwargs)
     return wrapped
 
 
+def current_business_id():
+    """The logged-in business account's workspace, or None."""
+    return session.get("business_id")
+
+
 @app.context_processor
 def inject_user():
-    """Make the logged-in user's name available in every template."""
+    """Make the logged-in user and their business available in every
+    template, plus whether demo logins are turned on."""
     user = None
+    business = None
     if "user_id" in session:
         user = get_db().execute(
             "SELECT * FROM users WHERE id = ?", (session["user_id"],)
         ).fetchone()
-    return {"current_user": user}
+        if user is not None and user["business_id"]:
+            business = get_db().execute(
+                "SELECT * FROM businesses WHERE id = ?",
+                (user["business_id"],),
+            ).fetchone()
+    return {
+        "current_user": user,
+        "current_business": business,
+        "demo_logins_enabled": demo_logins_enabled(),
+    }
 
 
 @app.route("/")
 def index():
     if "user_id" in session:
+        user = get_db().execute(
+            "SELECT role FROM users WHERE id = ?", (session["user_id"],)
+        ).fetchone()
+        if user is not None and user["role"] == "owner":
+            return redirect(url_for("admin"))
         return redirect(url_for("dashboard"))
     return redirect(url_for("login"))
 
 
 @app.route("/register", methods=["GET", "POST"])
 def register():
+    """Sign a business up for its own workspace: business name plus
+    the first admin account for that business. Starts a free trial."""
     if request.method == "POST":
+        business_name = request.form.get("business_name", "").strip()
         name = request.form["name"].strip()
         email = request.form["email"].strip().lower()
         password = request.form["password"]
@@ -233,6 +483,8 @@ def register():
         if len(password) < 6:
             flash("Your password needs to be at least 6 characters.")
             return redirect(url_for("register"))
+        if not business_name:
+            business_name = "%s's Help Desk" % name
         db = get_db()
         existing = db.execute(
             "SELECT id FROM users WHERE email = ?", (email,)
@@ -240,12 +492,24 @@ def register():
         if existing:
             flash("An account with that email already exists. Try logging in.")
             return redirect(url_for("login"))
+        trial_ends = (
+            date.today() + timedelta(days=config.TRIAL_DAYS)
+        ).isoformat()
         cur = db.execute(
-            "INSERT INTO users (name, email, password_hash) VALUES (?, ?, ?)",
-            (name, email, generate_password_hash(password)),
+            "INSERT INTO businesses (name, plan, trial_ends,"
+            " subscription_status, is_demo, created_date)"
+            " VALUES (?, 'trial', ?, 'trial', 0, ?)",
+            (business_name, trial_ends, date.today().isoformat()),
+        )
+        bid = cur.lastrowid
+        cur = db.execute(
+            "INSERT INTO users (business_id, name, email, password_hash, role)"
+            " VALUES (?, ?, ?, ?, 'member')",
+            (bid, name, email, generate_password_hash(password)),
         )
         db.commit()
         session["user_id"] = cur.lastrowid
+        session["business_id"] = bid
         return redirect(url_for("dashboard"))
     return render_template("register.html")
 
@@ -263,6 +527,9 @@ def login():
             flash("That email or password is not right. Please try again.")
             return redirect(url_for("login"))
         session["user_id"] = user["id"]
+        session["business_id"] = user["business_id"]
+        if user["role"] == "owner":
+            return redirect(url_for("admin"))
         return redirect(url_for("dashboard"))
     return render_template("login.html")
 
@@ -274,6 +541,61 @@ def logout():
 
 
 # ---------------------------------------------------------------------------
+# Owner admin — Melanie only
+# ---------------------------------------------------------------------------
+
+@app.route("/admin")
+@admin_required
+def admin():
+    """List every business on the product, with user and ticket counts."""
+    db = get_db()
+    businesses = db.execute(
+        """
+        SELECT b.*,
+          (SELECT COUNT(*) FROM users u WHERE u.business_id = b.id)
+            AS user_count,
+          (SELECT COUNT(*) FROM tickets t WHERE t.business_id = b.id)
+            AS ticket_count
+        FROM businesses b
+        ORDER BY b.created_date DESC, b.id DESC
+        """
+    ).fetchall()
+    return render_template("admin.html", businesses=businesses)
+
+
+@app.route("/admin/business/<int:business_id>")
+@admin_required
+def admin_business(business_id):
+    """One business, as the owner sees it: its users and its tickets."""
+    db = get_db()
+    business = db.execute(
+        "SELECT * FROM businesses WHERE id = ?", (business_id,)
+    ).fetchone()
+    if business is None:
+        flash("That business was not found.")
+        return redirect(url_for("admin"))
+    users = db.execute(
+        "SELECT * FROM users WHERE business_id = ? ORDER BY name",
+        (business_id,),
+    ).fetchall()
+    tickets = db.execute(
+        """
+        SELECT t.*, c.name AS customer_name, s.name AS staff_name
+        FROM tickets t
+        LEFT JOIN customers c ON c.id = t.customer_id
+        LEFT JOIN staff s ON s.id = t.staff_id
+        WHERE t.business_id = ?
+        ORDER BY t.created_date DESC, t.id DESC LIMIT 20
+        """,
+        (business_id,),
+    ).fetchall()
+    return render_template(
+        "admin_business.html", business=business, users=users,
+        tickets=tickets,
+    )
+
+
+# ---------------------------------------------------------------------------
 # Dashboard
 # ---------------------------------------------------------------------------
 
@@ -281,12 +603,15 @@ def logout():
 @login_required
 def dashboard():
     db = get_db()
-    uid = session["user_id"]
+    bid = current_business_id()
+    business = db.execute(
+        "SELECT * FROM businesses WHERE id = ?", (bid,)
+    ).fetchone()
 
     def count(where, args=()):
         return db.execute(
-            f"SELECT COUNT(*) FROM tickets WHERE user_id = ? {where}",
-            (uid,) + tuple(args),
+            "SELECT COUNT(*) FROM tickets WHERE business_id = ? %s" % where,
+            (bid,) + tuple(args),
         ).fetchone()[0]
 
     total = count("")
@@ -295,12 +620,12 @@ def dashboard():
     waiting = count("AND status = ?", ("Waiting",))
     resolved = count("AND status IN ('Resolved', 'Closed')")
     urgent_open = db.execute(
-        "SELECT * FROM tickets WHERE user_id = ? AND priority = 'Urgent'"
+        "SELECT * FROM tickets WHERE business_id = ? AND priority = 'Urgent'"
         " AND status = 'Open' ORDER BY created_date",
-        (uid,),
+        (bid,),
     ).fetchall()
     total_customers = db.execute(
-        "SELECT COUNT(*) FROM customers WHERE user_id = ?", (uid,)
+        "SELECT COUNT(*) FROM customers WHERE business_id = ?", (bid,)
     ).fetchone()[0]
     recent = db.execute(
         """
@@ -308,13 +633,14 @@ def dashboard():
         FROM tickets t
         LEFT JOIN customers c ON c.id = t.customer_id
         LEFT JOIN staff s ON s.id = t.staff_id
-        WHERE t.user_id = ?
+        WHERE t.business_id = ?
         ORDER BY t.created_date DESC, t.id DESC LIMIT 5
         """,
-        (uid,),
+        (bid,),
     ).fetchall()
     return render_template(
         "dashboard.html",
+        business=business,
         total_tickets=total,
         open_tickets=open_count,
         in_progress=in_progress,
@@ -331,16 +657,16 @@ def dashboard():
 def chart_data():
     """JSON for the two dashboard charts: tickets by status, by category."""
     db = get_db()
-    uid = session["user_id"]
+    bid = current_business_id()
     by_status = db.execute(
-        "SELECT status, COUNT(*) AS n FROM tickets WHERE user_id = ?"
+        "SELECT status, COUNT(*) AS n FROM tickets WHERE business_id = ?"
         " GROUP BY status",
-        (uid,),
+        (bid,),
     ).fetchall()
     by_category = db.execute(
-        "SELECT category, COUNT(*) AS n FROM tickets WHERE user_id = ?"
+        "SELECT category, COUNT(*) AS n FROM tickets WHERE business_id = ?"
         " GROUP BY category ORDER BY n DESC",
-        (uid,),
+        (bid,),
     ).fetchall()
     # Keep statuses in a fixed order so the chart is easy to read.
     status_order = {s: i for i, s in enumerate(STATUSES)}
@@ -359,16 +685,16 @@ def chart_data():
 # Tickets
 # ---------------------------------------------------------------------------
 
-def ticket_list_query(uid, search="", status="", priority="", category=""):
+def ticket_list_query(bid, search="", status="", priority="", category=""):
     """Build the filtered ticket list query. Returns (sql, args)."""
     sql = """
         SELECT t.*, c.name AS customer_name, s.name AS staff_name
         FROM tickets t
         LEFT JOIN customers c ON c.id = t.customer_id
         LEFT JOIN staff s ON s.id = t.staff_id
-        WHERE t.user_id = ?
+        WHERE t.business_id = ?
     """
-    args = [uid]
+    args = [bid]
     if search:
         sql += " AND (t.title LIKE ? OR t.description LIKE ?)"
         args += ["%" + search + "%", "%" + search + "%"]
@@ -389,18 +715,18 @@ def ticket_list_query(uid, search="", status="", priority="", category=""):
 @login_required
 def tickets():
     db = get_db()
-    uid = session["user_id"]
+    bid = current_business_id()
     search = request.args.get("q", "").strip()
     status = request.args.get("status", "")
     priority = request.args.get("priority", "")
     category = request.args.get("category", "")
-    sql, args = ticket_list_query(uid, search, status, priority, category)
+    sql, args = ticket_list_query(bid, search, status, priority, category)
     rows = db.execute(sql, args).fetchall()
     customers = db.execute(
-        "SELECT * FROM customers WHERE user_id = ? ORDER BY name", (uid,)
+        "SELECT * FROM customers WHERE business_id = ? ORDER BY name", (bid,)
     ).fetchall()
     staff = db.execute(
-        "SELECT * FROM staff WHERE user_id = ? ORDER BY name", (uid,)
+        "SELECT * FROM staff WHERE business_id = ? ORDER BY name", (bid,)
     ).fetchall()
     return render_template(
         "tickets.html", tickets=rows, search=search, status=status,
@@ -414,6 +740,7 @@ def tickets():
 @login_required
 def new_ticket():
     db = get_db()
+    bid = current_business_id()
     uid = session["user_id"]
     if request.method == "POST":
         title = request.form["title"].strip()
@@ -430,19 +757,19 @@ def new_ticket():
         if priority not in PRIORITIES:
             priority = "Medium"
         cur = db.execute(
-            "INSERT INTO tickets (user_id, title, description, customer_id,"
-            " staff_id, category, priority, status, created_date)"
-            " VALUES (?, ?, ?, ?, ?, ?, ?, 'Open', ?)",
-            (uid, title, description, customer_id, staff_id,
+            "INSERT INTO tickets (business_id, user_id, title, description,"
+            " customer_id, staff_id, category, priority, status, created_date)"
+            " VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'Open', ?)",
+            (bid, uid, title, description, customer_id, staff_id,
              category, priority, date.today().isoformat()),
         )
         db.commit()
         return redirect(url_for("ticket_detail", ticket_id=cur.lastrowid))
     customers = db.execute(
-        "SELECT * FROM customers WHERE user_id = ? ORDER BY name", (uid,)
+        "SELECT * FROM customers WHERE business_id = ? ORDER BY name", (bid,)
     ).fetchall()
     staff = db.execute(
-        "SELECT * FROM staff WHERE user_id = ? ORDER BY name", (uid,)
+        "SELECT * FROM staff WHERE business_id = ? ORDER BY name", (bid,)
     ).fetchall()
     return render_template(
         "new_ticket.html", customers=customers, staff=staff,
@@ -454,6 +781,7 @@ def new_ticket():
 @login_required
 def ticket_detail(ticket_id):
     db = get_db()
+    bid = current_business_id()
     ticket = db.execute(
         """
         SELECT t.*, c.name AS customer_name, c.email AS customer_email,
@@ -461,16 +789,16 @@ def ticket_detail(ticket_id):
         FROM tickets t
         LEFT JOIN customers c ON c.id = t.customer_id
         LEFT JOIN staff s ON s.id = t.staff_id
-        WHERE t.id = ? AND t.user_id = ?
+        WHERE t.id = ? AND t.business_id = ?
         """,
-        (ticket_id, session["user_id"]),
+        (ticket_id, bid),
     ).fetchone()
     if ticket is None:
         flash("That ticket was not found.")
         return redirect(url_for("tickets"))
     staff = db.execute(
-        "SELECT * FROM staff WHERE user_id = ? ORDER BY name",
-        (session["user_id"],),
+        "SELECT * FROM staff WHERE business_id = ? ORDER BY name",
+        (bid,),
     ).fetchall()
     return render_template(
         "ticket_detail.html", ticket=ticket, staff=staff, statuses=STATUSES,
@@ -486,8 +814,8 @@ def change_status(ticket_id):
         return redirect(url_for("ticket_detail", ticket_id=ticket_id))
     db = get_db()
     db.execute(
-        "UPDATE tickets SET status = ? WHERE id = ? AND user_id = ?",
-        (new_status, ticket_id, session["user_id"]),
+        "UPDATE tickets SET status = ? WHERE id = ? AND business_id = ?",
+        (new_status, ticket_id, current_business_id()),
     )
     db.commit()
     return redirect(url_for("ticket_detail", ticket_id=ticket_id))
@@ -498,19 +826,20 @@ def change_status(ticket_id):
 def assign_ticket(ticket_id):
     staff_id = request.form.get("staff_id") or None
     db = get_db()
-    # Only assign to staff on this account — check the staff member exists
-    # and belongs to the logged-in user first.
+    bid = current_business_id()
+    # Only assign to staff in this business — check the staff member
+    # exists and belongs to this business first.
     if staff_id:
         member = db.execute(
-            "SELECT id FROM staff WHERE id = ? AND user_id = ?",
-            (staff_id, session["user_id"]),
+            "SELECT id FROM staff WHERE id = ? AND business_id = ?",
+            (staff_id, bid),
         ).fetchone()
         if member is None:
             flash("That staff member was not found.")
             return redirect(url_for("ticket_detail", ticket_id=ticket_id))
     db.execute(
-        "UPDATE tickets SET staff_id = ? WHERE id = ? AND user_id = ?",
-        (staff_id, ticket_id, session["user_id"]),
+        "UPDATE tickets SET staff_id = ? WHERE id = ? AND business_id = ?",
+        (staff_id, ticket_id, bid),
     )
     db.commit()
     return redirect(url_for("ticket_detail", ticket_id=ticket_id))
@@ -521,8 +850,8 @@ def assign_ticket(ticket_id):
 def delete_ticket(ticket_id):
     db = get_db()
     db.execute(
-        "DELETE FROM tickets WHERE id = ? AND user_id = ?",
-        (ticket_id, session["user_id"]),
+        "DELETE FROM tickets WHERE id = ? AND business_id = ?",
+        (ticket_id, current_business_id()),
     )
     db.commit()
     return redirect(url_for("tickets"))
@@ -537,8 +866,8 @@ def delete_ticket(ticket_id):
 def customers():
     db = get_db()
     rows = db.execute(
-        "SELECT * FROM customers WHERE user_id = ? ORDER BY name",
-        (session["user_id"],),
+        "SELECT * FROM customers WHERE business_id = ? ORDER BY name",
+        (current_business_id(),),
     ).fetchall()
     return render_template("customers.html", customers=rows)
 
@@ -548,8 +877,10 @@ def customers():
 def add_customer():
     db = get_db()
     db.execute(
-        "INSERT INTO customers (user_id, name, email, phone) VALUES (?, ?, ?, ?)",
+        "INSERT INTO customers (business_id, user_id, name, email, phone)"
+        " VALUES (?, ?, ?, ?, ?)",
         (
+            current_business_id(),
             session["user_id"],
             request.form["name"].strip(),
             request.form.get("email", "").strip(),
@@ -565,8 +896,8 @@ def add_customer():
 def staff_list():
     db = get_db()
     rows = db.execute(
-        "SELECT * FROM staff WHERE user_id = ? ORDER BY name",
-        (session["user_id"],),
+        "SELECT * FROM staff WHERE business_id = ? ORDER BY name",
+        (current_business_id(),),
     ).fetchall()
     return render_template("staff.html", staff=rows)
 
@@ -576,8 +907,10 @@ def staff_list():
 def add_staff():
     db = get_db()
     db.execute(
-        "INSERT INTO staff (user_id, name, email, role) VALUES (?, ?, ?, ?)",
+        "INSERT INTO staff (business_id, user_id, name, email, role)"
+        " VALUES (?, ?, ?, ?, ?)",
         (
+            current_business_id(),
             session["user_id"],
             request.form["name"].strip(),
             request.form.get("email", "").strip(),
@@ -589,17 +922,76 @@ def add_staff():
 
 
 # ---------------------------------------------------------------------------
+# Team — more logins for your own business
+# ---------------------------------------------------------------------------
+
+@app.route("/team")
+@login_required
+def team():
+    db = get_db()
+    rows = db.execute(
+        "SELECT * FROM users WHERE business_id = ? ORDER BY name",
+        (current_business_id(),),
+    ).fetchall()
+    return render_template("team.html", members=rows)
+
+
+@app.route("/team/add", methods=["POST"])
+@login_required
+def add_team_member():
+    name = request.form["name"].strip()
+    email = request.form["email"].strip().lower()
+    password = request.form["password"]
+    if not name or not email or not password or len(password) < 6:
+        flash("Give a name, an email and a password of at least 6 characters.")
+        return redirect(url_for("team"))
+    db = get_db()
+    if db.execute("SELECT id FROM users WHERE email = ?", (email,)).fetchone():
+        flash("An account with that email already exists.")
+        return redirect(url_for("team"))
+    db.execute(
+        "INSERT INTO users (business_id, name, email, password_hash, role)"
+        " VALUES (?, ?, ?, ?, 'member')",
+        (current_business_id(), name, email,
+         generate_password_hash(password)),
+    )
+    db.commit()
+    return redirect(url_for("team"))
+
+
+# ---------------------------------------------------------------------------
+# Billing — trial and plan (config only, no live payments yet)
+# ---------------------------------------------------------------------------
+
+@app.route("/billing")
+@login_required
+def billing():
+    db = get_db()
+    business = db.execute(
+        "SELECT * FROM businesses WHERE id = ?", (current_business_id(),)
+    ).fetchone()
+    return render_template(
+        "billing.html",
+        business=business,
+        plan_name=config.PLAN_NAME,
+        plan_price=config.PLAN_PRICE_DOLLARS,
+        trial_days=config.TRIAL_DAYS,
+        payment_link=config.STRIPE_PAYMENT_LINK,
+    )
+
+
+# ---------------------------------------------------------------------------
 # Reports — Excel export
 # ---------------------------------------------------------------------------
 
 @app.route("/reports/export")
 @login_required
 def export_excel():
-    """Download this account's tickets as an Excel workbook."""
+    """Download this business's tickets as an Excel workbook."""
     from openpyxl import Workbook
 
     db = get_db()
-    uid = session["user_id"]
+    bid = current_business_id()
     wb = Workbook()
     sheet = wb.active
     sheet.title = "Tickets"
@@ -613,10 +1005,10 @@ def export_excel():
         FROM tickets t
         LEFT JOIN customers c ON c.id = t.customer_id
         LEFT JOIN staff s ON s.id = t.staff_id
-        WHERE t.user_id = ?
+        WHERE t.business_id = ?
         ORDER BY t.created_date DESC, t.id DESC
         """,
-        (uid,),
+        (bid,),
     ):
         sheet.append(
             [row["id"], row["title"], row["description"], row["customer_name"],
@@ -630,6 +1022,17 @@ def export_excel():
     )
 
 
+# No database work happens at import time. The tables are created
+# on first use inside the worker (see get_db above). Creating the
+# Turso client at import would build its Rust tokio runtime in the
+# gunicorn master process, before it forks its workers — and the
+# forked runtime deadlocks, so no worker ever answers a request.
+# (That was the Dec 9 crash loop on Verified Textbooks: workers
+# booted, then hung until the 120s timeout killed them.)
+
+
 if __name__ == "__main__":
-    init_db()
+    with app.app_context():
+        init_db()
+        ensure_owner_access()
     app.run(debug=True)

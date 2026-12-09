@@ -1,0 +1,26 @@
+# Render deploy settings for the Help Desk Ticket System.
+# Nothing here deploys anything by itself — it only tells Render
+# how to run the app when Melanie creates the service.
+services:
+  - type: web
+    name: help-desk-ticket-system
+    env: python
+    plan: free
+    buildCommand: pip install -r requirements.txt
+    startCommand: gunicorn --bind 0.0.0.0:$PORT --timeout 120 app:app
+    envVars:
+      # The Turso database URL. This is not a secret, but there is
+      # no database yet — add TURSO_DATABASE_URL in the Render
+      # dashboard after creating the Turso database.
+      #
+      # The secrets below are NOT in this file. Set each one in the
+      # Render dashboard (Environment). sync: false means Render
+      # never overwrites the dashboard value from this file.
+      - key: TURSO_AUTH_TOKEN
+        sync: false
+      # The owner password. Only Melanie knows it.
+      - key: ADMIN_PASSWORD
+        sync: false
+      # The key that signs login sessions.
+      - key: SECRET_KEY
+        sync: false

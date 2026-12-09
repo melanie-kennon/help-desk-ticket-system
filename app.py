@@ -18,6 +18,10 @@ What it does:
   recent tickets, and an alert for urgent open tickets.
 - Customers: add and list customers. Staff: add and list staff.
   Team: add more logins to your own business.
+- Replies: staff and customers talk on a ticket, staff keep
+  internal notes customers never see, and staff reuse canned
+  replies. Customers log in to their own portal to see only
+  their tickets, and rate a resolved ticket happy, okay or unhappy.
 - Billing: every new business gets a 30-day free trial, then the
   Starter plan (see config.py). Billing is config only for now —
   no Stripe product or key is created here.
@@ -39,7 +43,7 @@ How it works:
 
 import os
 import secrets
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta
 from functools import wraps
 
 from flask import (
@@ -143,6 +147,9 @@ def migrate_old_db(db):
             db.execute(
                 "ALTER TABLE %s ADD COLUMN business_id INTEGER" % table
             )
+    # Portal login: customers get a password only when staff set one.
+    if "password_hash" not in _table_columns(db, "customers"):
+        db.execute("ALTER TABLE customers ADD COLUMN password_hash TEXT")
     biz_cols = _table_columns(db, "businesses")
     for col, ddl in (
         ("plan", "TEXT NOT NULL DEFAULT 'trial'"),
@@ -237,6 +244,42 @@ def init_db():
             FOREIGN KEY (user_id) REFERENCES users (id),
             FOREIGN KEY (customer_id) REFERENCES customers (id),
             FOREIGN KEY (staff_id) REFERENCES staff (id)
+        );
+        """
+    )
+    # Replies / portal tables
+    db.executescript(
+        """
+        CREATE TABLE IF NOT EXISTS ticket_replies (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            business_id INTEGER NOT NULL,
+            ticket_id INTEGER NOT NULL,
+            author_type TEXT NOT NULL,
+            author_name TEXT NOT NULL,
+            body TEXT NOT NULL,
+            is_internal INTEGER NOT NULL DEFAULT 0,
+            created_at TEXT NOT NULL,
+            FOREIGN KEY (business_id) REFERENCES businesses (id),
+            FOREIGN KEY (ticket_id) REFERENCES tickets (id)
+        );
+        CREATE TABLE IF NOT EXISTS canned_replies (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            business_id INTEGER NOT NULL,
+            title TEXT NOT NULL,
+            body TEXT NOT NULL,
+            FOREIGN KEY (business_id) REFERENCES businesses (id)
+        );
+        CREATE TABLE IF NOT EXISTS ticket_ratings (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            business_id INTEGER NOT NULL,
+            ticket_id INTEGER NOT NULL,
+            customer_id INTEGER NOT NULL,
+            score TEXT NOT NULL,
+            comment TEXT,
+            created_at TEXT NOT NULL,
+            FOREIGN KEY (business_id) REFERENCES businesses (id),
+            FOREIGN KEY (ticket_id) REFERENCES tickets (id),
+            FOREIGN KEY (customer_id) REFERENCES customers (id)
         );
         """
     )
@@ -458,6 +501,8 @@ def inject_user():
 
 @app.route("/")
 def index():
+    if "portal_customer_id" in session:
+        return redirect(url_for("portal"))
     if "user_id" in session:
         user = get_db().execute(
             "SELECT role FROM users WHERE id = ?", (session["user_id"],)
@@ -800,8 +845,42 @@ def ticket_detail(ticket_id):
         "SELECT * FROM staff WHERE business_id = ? ORDER BY name",
         (bid,),
     ).fetchall()
+    replies = db.execute(
+        "SELECT * FROM ticket_replies WHERE ticket_id = ?"
+        " AND business_id = ? AND is_internal = 0"
+        " ORDER BY created_at, id",
+        (ticket_id, bid),
+    ).fetchall()
+    internal_notes = db.execute(
+        "SELECT * FROM ticket_replies WHERE ticket_id = ?"
+        " AND business_id = ? AND is_internal = 1"
+        " ORDER BY created_at, id",
+        (ticket_id, bid),
+    ).fetchall()
+    rating = db.execute(
+        "SELECT * FROM ticket_ratings WHERE ticket_id = ?"
+        " AND business_id = ?",
+        (ticket_id, bid),
+    ).fetchone()
+    canned = db.execute(
+        "SELECT * FROM canned_replies WHERE business_id = ? ORDER BY title",
+        (bid,),
+    ).fetchall()
+    # A canned reply picked on the page comes back as ?canned=<id>
+    # and fills in the reply box.
+    prefill = ""
+    canned_id = request.args.get("canned", type=int)
+    if canned_id:
+        chosen = db.execute(
+            "SELECT * FROM canned_replies WHERE id = ? AND business_id = ?",
+            (canned_id, bid),
+        ).fetchone()
+        if chosen is not None:
+            prefill = chosen["body"]
     return render_template(
         "ticket_detail.html", ticket=ticket, staff=staff, statuses=STATUSES,
+        replies=replies, internal_notes=internal_notes, rating=rating,
+        canned=canned, prefill=prefill, rating_labels=RATING_LABELS,
     )
 
 
@@ -849,12 +928,314 @@ def assign_ticket(ticket_id):
 @login_required
 def delete_ticket(ticket_id):
     db = get_db()
+    bid = current_business_id()
+    db.execute(
+        "DELETE FROM ticket_replies WHERE ticket_id = ? AND business_id = ?",
+        (ticket_id, bid),
+    )
+    db.execute(
+        "DELETE FROM ticket_ratings WHERE ticket_id = ? AND business_id = ?",
+        (ticket_id, bid),
+    )
     db.execute(
         "DELETE FROM tickets WHERE id = ? AND business_id = ?",
-        (ticket_id, current_business_id()),
+        (ticket_id, bid),
     )
     db.commit()
     return redirect(url_for("tickets"))
+
+
+# ---------------------------------------------------------------------------
+# --- Replies, canned replies, customer portal ---
+# ---------------------------------------------------------------------------
+
+RATING_SCORES = ["happy", "okay", "unhappy"]
+RATING_LABELS = {"happy": "Happy", "okay": "Okay", "unhappy": "Unhappy"}
+
+
+def portal_required(view):
+    """Only a logged-in portal customer can open portal pages."""
+    @wraps(view)
+    def wrapped(*args, **kwargs):
+        if "portal_customer_id" not in session:
+            return redirect(url_for("portal_login"))
+        return view(*args, **kwargs)
+    return wrapped
+
+
+def _portal_customer(db):
+    """The logged-in portal customer, or None if they are gone."""
+    if "portal_customer_id" not in session:
+        return None
+    return db.execute(
+        "SELECT * FROM customers WHERE id = ? AND business_id = ?",
+        (session["portal_customer_id"], session["portal_business_id"]),
+    ).fetchone()
+
+
+def _own_ticket(db, ticket_id, customer_id, bid):
+    """A ticket that belongs to this business and this customer."""
+    return db.execute(
+        """
+        SELECT t.*, c.name AS customer_name, s.name AS staff_name
+        FROM tickets t
+        LEFT JOIN customers c ON c.id = t.customer_id
+        LEFT JOIN staff s ON s.id = t.staff_id
+        WHERE t.id = ? AND t.business_id = ? AND t.customer_id = ?
+        """,
+        (ticket_id, bid, customer_id),
+    ).fetchone()
+
+
+def _staff_ticket(db, ticket_id, bid):
+    """A ticket that belongs to this business, for staff pages."""
+    return db.execute(
+        "SELECT * FROM tickets WHERE id = ? AND business_id = ?",
+        (ticket_id, bid),
+    ).fetchone()
+
+
+@app.route("/tickets/<int:ticket_id>/reply", methods=["POST"])
+@login_required
+def add_reply(ticket_id):
+    """Staff reply on a ticket — a public reply the customer sees,
+    or an internal note only staff can see."""
+    db = get_db()
+    bid = current_business_id()
+    if _staff_ticket(db, ticket_id, bid) is None:
+        flash("That ticket was not found.")
+        return redirect(url_for("tickets"))
+    body = request.form.get("body", "").strip()
+    is_internal = 1 if request.form.get("is_internal") == "1" else 0
+    if not body:
+        flash("Write something first.")
+        return redirect(url_for("ticket_detail", ticket_id=ticket_id))
+    user = db.execute(
+        "SELECT name FROM users WHERE id = ?", (session["user_id"],)
+    ).fetchone()
+    db.execute(
+        "INSERT INTO ticket_replies (business_id, ticket_id, author_type,"
+        " author_name, body, is_internal, created_at)"
+        " VALUES (?, ?, 'staff', ?, ?, ?, ?)",
+        (bid, ticket_id, user["name"], body, is_internal,
+         datetime.now().isoformat()),
+    )
+    db.commit()
+    flash("Internal note saved." if is_internal else "Reply sent.")
+    return redirect(url_for("ticket_detail", ticket_id=ticket_id))
+
+
+@app.route("/canned")
+@login_required
+def canned_replies():
+    """List the business's saved replies."""
+    db = get_db()
+    rows = db.execute(
+        "SELECT * FROM canned_replies WHERE business_id = ? ORDER BY title",
+        (current_business_id(),),
+    ).fetchall()
+    return render_template("canned.html", canned=rows)
+
+
+@app.route("/canned/add", methods=["POST"])
+@login_required
+def add_canned_reply():
+    title = request.form.get("title", "").strip()
+    body = request.form.get("body", "").strip()
+    if not title or not body:
+        flash("Give the canned reply a title and some words.")
+        return redirect(url_for("canned_replies"))
+    db = get_db()
+    db.execute(
+        "INSERT INTO canned_replies (business_id, title, body)"
+        " VALUES (?, ?, ?)",
+        (current_business_id(), title, body),
+    )
+    db.commit()
+    return redirect(url_for("canned_replies"))
+
+
+@app.route("/canned/<int:canned_id>/delete", methods=["POST"])
+@login_required
+def delete_canned_reply(canned_id):
+    db = get_db()
+    db.execute(
+        "DELETE FROM canned_replies WHERE id = ? AND business_id = ?",
+        (canned_id, current_business_id()),
+    )
+    db.commit()
+    return redirect(url_for("canned_replies"))
+
+
+@app.route("/portal/login", methods=["GET", "POST"])
+def portal_login():
+    """Customers log in here to see their own tickets. They use the
+    email and portal password their business set for them. A
+    customer with no portal password cannot log in at all."""
+    if request.method == "POST":
+        email = request.form.get("email", "").strip().lower()
+        password = request.form.get("password", "")
+        db = get_db()
+        customer = None
+        for row in db.execute(
+            "SELECT * FROM customers WHERE email = ?"
+            " AND password_hash IS NOT NULL",
+            (email,),
+        ).fetchall():
+            if check_password_hash(row["password_hash"], password):
+                customer = row
+                break
+        if customer is None:
+            flash("That email or password is not right. Please try again.")
+            return redirect(url_for("portal_login"))
+        session["portal_customer_id"] = customer["id"]
+        session["portal_business_id"] = customer["business_id"]
+        return redirect(url_for("portal"))
+    return render_template("portal_login.html")
+
+
+@app.route("/portal/logout")
+def portal_logout():
+    session.pop("portal_customer_id", None)
+    session.pop("portal_business_id", None)
+    return redirect(url_for("portal_login"))
+
+
+@app.route("/portal")
+@portal_required
+def portal():
+    """The customer's own tickets — never anyone else's."""
+    db = get_db()
+    customer = _portal_customer(db)
+    if customer is None:
+        session.pop("portal_customer_id", None)
+        session.pop("portal_business_id", None)
+        return redirect(url_for("portal_login"))
+    business = db.execute(
+        "SELECT * FROM businesses WHERE id = ?",
+        (customer["business_id"],),
+    ).fetchone()
+    tickets = db.execute(
+        """
+        SELECT t.*, s.name AS staff_name
+        FROM tickets t
+        LEFT JOIN staff s ON s.id = t.staff_id
+        WHERE t.business_id = ? AND t.customer_id = ?
+        ORDER BY t.created_date DESC, t.id DESC
+        """,
+        (customer["business_id"], customer["id"]),
+    ).fetchall()
+    return render_template(
+        "portal.html", customer=customer, business=business,
+        tickets=tickets,
+    )
+
+
+@app.route("/portal/tickets/<int:ticket_id>")
+@portal_required
+def portal_ticket(ticket_id):
+    """One of the customer's own tickets, with public replies only.
+    Internal notes are never shown here."""
+    db = get_db()
+    customer = _portal_customer(db)
+    if customer is None:
+        session.pop("portal_customer_id", None)
+        session.pop("portal_business_id", None)
+        return redirect(url_for("portal_login"))
+    ticket = _own_ticket(
+        db, ticket_id, customer["id"], customer["business_id"]
+    )
+    if ticket is None:
+        flash("That ticket was not found.")
+        return redirect(url_for("portal"))
+    replies = db.execute(
+        "SELECT * FROM ticket_replies WHERE ticket_id = ?"
+        " AND business_id = ? AND is_internal = 0"
+        " ORDER BY created_at, id",
+        (ticket_id, customer["business_id"]),
+    ).fetchall()
+    rating = db.execute(
+        "SELECT * FROM ticket_ratings WHERE ticket_id = ?"
+        " AND business_id = ?",
+        (ticket_id, customer["business_id"]),
+    ).fetchone()
+    return render_template(
+        "portal_ticket.html", customer=customer, ticket=ticket,
+        replies=replies, rating=rating, rating_labels=RATING_LABELS,
+    )
+
+
+@app.route("/portal/tickets/<int:ticket_id>/reply", methods=["POST"])
+@portal_required
+def portal_reply(ticket_id):
+    """A customer replies on their own ticket. The reply is public —
+    customers can never write internal notes."""
+    db = get_db()
+    customer = _portal_customer(db)
+    if customer is None:
+        return redirect(url_for("portal_login"))
+    ticket = _own_ticket(
+        db, ticket_id, customer["id"], customer["business_id"]
+    )
+    if ticket is None:
+        flash("That ticket was not found.")
+        return redirect(url_for("portal"))
+    body = request.form.get("body", "").strip()
+    if not body:
+        flash("Write something first.")
+        return redirect(url_for("portal_ticket", ticket_id=ticket_id))
+    db.execute(
+        "INSERT INTO ticket_replies (business_id, ticket_id, author_type,"
+        " author_name, body, is_internal, created_at)"
+        " VALUES (?, ?, 'customer', ?, ?, 0, ?)",
+        (customer["business_id"], ticket_id, customer["name"], body,
+         datetime.now().isoformat()),
+    )
+    db.commit()
+    flash("Reply sent.")
+    return redirect(url_for("portal_ticket", ticket_id=ticket_id))
+
+
+@app.route("/portal/tickets/<int:ticket_id>/rate", methods=["POST"])
+@portal_required
+def portal_rate(ticket_id):
+    """Rate a resolved or closed ticket: happy, okay or unhappy.
+    One rating per ticket — a second try is turned away."""
+    db = get_db()
+    customer = _portal_customer(db)
+    if customer is None:
+        return redirect(url_for("portal_login"))
+    ticket = _own_ticket(
+        db, ticket_id, customer["id"], customer["business_id"]
+    )
+    if ticket is None:
+        flash("That ticket was not found.")
+        return redirect(url_for("portal"))
+    if ticket["status"] not in ("Resolved", "Closed"):
+        flash("You can rate this ticket once it is resolved.")
+        return redirect(url_for("portal_ticket", ticket_id=ticket_id))
+    existing = db.execute(
+        "SELECT id FROM ticket_ratings WHERE ticket_id = ?"
+        " AND business_id = ?",
+        (ticket_id, customer["business_id"]),
+    ).fetchone()
+    if existing is not None:
+        flash("You already rated this ticket.")
+        return redirect(url_for("portal_ticket", ticket_id=ticket_id))
+    score = request.form.get("score", "")
+    comment = request.form.get("comment", "").strip()
+    if score not in RATING_SCORES:
+        flash("Pick happy, okay or unhappy.")
+        return redirect(url_for("portal_ticket", ticket_id=ticket_id))
+    db.execute(
+        "INSERT INTO ticket_ratings (business_id, ticket_id, customer_id,"
+        " score, comment, created_at) VALUES (?, ?, ?, ?, ?, ?)",
+        (customer["business_id"], ticket_id, customer["id"], score,
+         comment, datetime.now().isoformat()),
+    )
+    db.commit()
+    flash("Thanks for rating us.")
+    return redirect(url_for("portal_ticket", ticket_id=ticket_id))
 
 
 # ---------------------------------------------------------------------------
@@ -875,16 +1256,27 @@ def customers():
 @app.route("/customers/add", methods=["POST"])
 @login_required
 def add_customer():
+    # A portal password is optional: give one and the customer can
+    # log in to the portal to see their own tickets. Leave it blank
+    # and the customer has no portal login.
+    portal_password = request.form.get("portal_password", "")
+    password_hash = None
+    if portal_password:
+        if len(portal_password) < 6:
+            flash("The portal password needs to be at least 6 characters.")
+            return redirect(url_for("customers"))
+        password_hash = generate_password_hash(portal_password)
     db = get_db()
     db.execute(
-        "INSERT INTO customers (business_id, user_id, name, email, phone)"
-        " VALUES (?, ?, ?, ?, ?)",
+        "INSERT INTO customers (business_id, user_id, name, email, phone,"
+        " password_hash) VALUES (?, ?, ?, ?, ?, ?)",
         (
             current_business_id(),
             session["user_id"],
             request.form["name"].strip(),
             request.form.get("email", "").strip(),
             request.form.get("phone", "").strip(),
+            password_hash,
         ),
     )
     db.commit()

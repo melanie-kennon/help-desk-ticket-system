@@ -1,0 +1,46 @@
+{% extends "base.html" %}
+{% block title %}{{ ticket["title"] }} — TicketTidy{% endblock %}
+{% block content %}
+<h2>{{ ticket["title"] }}</h2>
+<table>
+  <tr><th>Status</th><td>{{ ticket["status"] }}</td></tr>
+  <tr><th>Priority</th><td>{{ ticket["priority"] }}</td></tr>
+  <tr><th>Category</th><td>{{ ticket["category"] }}</td></tr>
+  <tr><th>Assigned To</th><td>{{ ticket["staff_name"] or "Unassigned" }}</td></tr>
+  <tr><th>Created</th><td>{{ ticket["created_date"] }}</td></tr>
+  <tr><th>Description</th><td>{{ ticket["description"] }}</td></tr>
+</table>
+
+<h3>Conversation</h3>
+{% if replies %}
+{% for reply in replies %}
+<p><strong>{{ reply["author_name"] }}</strong> — {{ reply["created_at"] }}<br>{{ reply["body"] }}</p>
+{% endfor %}
+{% else %}
+<p>No replies yet.</p>
+{% endif %}
+
+<h3>Reply</h3>
+<form method="post" action="{{ url_for('portal_reply', ticket_id=ticket['id']) }}">
+  <textarea name="body" rows="4" cols="60" placeholder="Write a reply..."></textarea><br>
+  <button type="submit">Send reply</button>
+</form>
+
+{% if ticket["status"] in ("Resolved", "Closed") %}
+  {% if rating %}
+  <h3>Your rating</h3>
+  <p>You rated this ticket: <strong>{{ rating_labels[rating["score"]] }}</strong>{% if rating["comment"] %} — {{ rating["comment"] }}{% endif %}</p>
+  {% else %}
+  <h3>How did we do?</h3>
+  <form method="post" action="{{ url_for('portal_rate', ticket_id=ticket['id']) }}">
+    <label><input type="radio" name="score" value="happy" required> Happy</label>
+    <label><input type="radio" name="score" value="okay"> Okay</label>
+    <label><input type="radio" name="score" value="unhappy"> Unhappy</label><br>
+    <input type="text" name="comment" placeholder="Anything to add? (optional)"><br>
+    <button type="submit">Send rating</button>
+  </form>
+  {% endif %}
+{% endif %}
+
+<p><a href="{{ url_for('portal') }}">Back to my tickets</a></p>
+{% endblock %}

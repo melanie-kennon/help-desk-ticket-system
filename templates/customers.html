@@ -8,17 +8,20 @@
   <input type="text" name="name" placeholder="Name" required>
   <input type="email" name="email" placeholder="Email">
   <input type="text" name="phone" placeholder="Phone">
+  <input type="password" name="portal_password" placeholder="Portal password (optional)">
   <button type="submit">Add customer</button>
 </form>
+<p>Give a portal password if this customer should log in to see their own tickets. Leave it blank and they have no portal login.</p>
 
 {% if customers %}
 <table>
-  <tr><th>Name</th><th>Email</th><th>Phone</th></tr>
+  <tr><th>Name</th><th>Email</th><th>Phone</th><th>Portal login</th></tr>
   {% for customer in customers %}
   <tr>
     <td>{{ customer["name"] }}</td>
     <td>{{ customer["email"] or "-" }}</td>
     <td>{{ customer["phone"] or "-" }}</td>
+    <td>{{ "Yes" if customer["password_hash"] else "No" }}</td>
   </tr>
   {% endfor %}
 </table>

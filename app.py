@@ -22,6 +22,11 @@ What it does:
   Starter plan (see config.py). Billing is config only for now —
   no Stripe product or key is created here.
 - Reports: download your business's tickets as an Excel file.
+- Reports page: tickets by status, agent, customer and category,
+  response and resolution times, and a satisfaction summary, with
+  a date range filter. Custom ticket fields (text, dropdown, date)
+  your business defines itself. In-app notifications (no email)
+  when a ticket is created, its status changes, or it is assigned.
 
 How it works:
 - Plain Python + Flask. Turso in production when TURSO_DATABASE_URL
@@ -39,7 +44,7 @@ How it works:
 
 import os
 import secrets
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta
 from functools import wraps
 
 from flask import (
@@ -121,6 +126,17 @@ def close_db(exception=None):
 def _table_columns(db, table):
     rows = db.execute("PRAGMA table_info(%s)" % table).fetchall()
     return {row["name"] for row in rows}
+
+
+def _table_exists(db, table):
+    """True when a table exists. Used for tables other teams own,
+    which may not be there yet — never assume they are."""
+    row = db.execute(
+        "SELECT COUNT(*) FROM sqlite_master"
+        " WHERE type = 'table' AND name = ?",
+        (table,),
+    ).fetchone()
+    return row[0] > 0
 
 
 def migrate_old_db(db):
@@ -241,6 +257,41 @@ def init_db():
         """
     )
     migrate_old_db(db)
+    # Reports tables (custom fields, notifications)
+    db.executescript(
+        """
+        CREATE TABLE IF NOT EXISTS custom_fields (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            business_id INTEGER NOT NULL,
+            name TEXT NOT NULL,
+            field_type TEXT NOT NULL,
+            options TEXT NOT NULL DEFAULT '',
+            sort_order INTEGER NOT NULL DEFAULT 0,
+            FOREIGN KEY (business_id) REFERENCES businesses (id)
+        );
+        CREATE TABLE IF NOT EXISTS ticket_field_values (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            business_id INTEGER NOT NULL,
+            ticket_id INTEGER NOT NULL,
+            field_id INTEGER NOT NULL,
+            value TEXT NOT NULL,
+            FOREIGN KEY (business_id) REFERENCES businesses (id),
+            FOREIGN KEY (ticket_id) REFERENCES tickets (id),
+            FOREIGN KEY (field_id) REFERENCES custom_fields (id)
+        );
+        CREATE TABLE IF NOT EXISTS notifications (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            business_id INTEGER NOT NULL,
+            user_id INTEGER,
+            message TEXT NOT NULL,
+            link TEXT,
+            is_read INTEGER NOT NULL DEFAULT 0,
+            created_at TEXT NOT NULL,
+            FOREIGN KEY (business_id) REFERENCES businesses (id),
+            FOREIGN KEY (user_id) REFERENCES users (id)
+        );
+        """
+    )
     if demo_logins_enabled():
         if db.execute("SELECT COUNT(*) FROM businesses").fetchone()[0] == 0:
             seed_data(db)
@@ -437,9 +488,12 @@ def current_business_id():
 @app.context_processor
 def inject_user():
     """Make the logged-in user and their business available in every
-    template, plus whether demo logins are turned on."""
+    template, plus whether demo logins are turned on, and how many
+    unread notifications the user has (0 when the table is not
+    there yet)."""
     user = None
     business = None
+    unread_notifications = 0
     if "user_id" in session:
         user = get_db().execute(
             "SELECT * FROM users WHERE id = ?", (session["user_id"],)
@@ -449,10 +503,24 @@ def inject_user():
                 "SELECT * FROM businesses WHERE id = ?",
                 (user["business_id"],),
             ).fetchone()
+        if (user is not None and user["business_id"]
+                and user["role"] != "owner"):
+            try:
+                db = get_db()
+                if _table_exists(db, "notifications"):
+                    unread_notifications = db.execute(
+                        "SELECT COUNT(*) FROM notifications"
+                        " WHERE business_id = ? AND is_read = 0"
+                        " AND (user_id IS NULL OR user_id = ?)",
+                        (user["business_id"], user["id"]),
+                    ).fetchone()[0]
+            except Exception:  # noqa: BLE001 - no bell is better than a crash
+                unread_notifications = 0
     return {
         "current_user": user,
         "current_business": business,
         "demo_logins_enabled": demo_logins_enabled(),
+        "unread_notifications": unread_notifications,
     }
 
 
@@ -763,8 +831,14 @@ def new_ticket():
             (bid, uid, title, description, customer_id, staff_id,
              category, priority, date.today().isoformat()),
         )
+        ticket_id = cur.lastrowid
+        _save_ticket_field_values(db, bid, ticket_id, request.form)
+        notify(
+            db, bid, None, "New ticket: %s." % title,
+            url_for("ticket_detail", ticket_id=ticket_id),
+        )
         db.commit()
-        return redirect(url_for("ticket_detail", ticket_id=cur.lastrowid))
+        return redirect(url_for("ticket_detail", ticket_id=ticket_id))
     customers = db.execute(
         "SELECT * FROM customers WHERE business_id = ? ORDER BY name", (bid,)
     ).fetchall()
@@ -774,6 +848,7 @@ def new_ticket():
     return render_template(
         "new_ticket.html", customers=customers, staff=staff,
         categories=CATEGORIES, priorities=PRIORITIES,
+        custom_fields=_custom_field_dicts(db, bid), field_values={},
     )
 
 
@@ -800,8 +875,24 @@ def ticket_detail(ticket_id):
         "SELECT * FROM staff WHERE business_id = ? ORDER BY name",
         (bid,),
     ).fetchall()
+    ticket_field_values = db.execute(
+        """
+        SELECT f.id AS field_id, f.name AS name, v.value AS value
+        FROM ticket_field_values v
+        JOIN custom_fields f ON f.id = v.field_id
+        WHERE v.ticket_id = ? AND v.business_id = ?
+        ORDER BY f.sort_order, f.id
+        """,
+        (ticket_id, bid),
+    ).fetchall()
+    field_values = {
+        row["field_id"]: row["value"] for row in ticket_field_values
+    }
     return render_template(
         "ticket_detail.html", ticket=ticket, staff=staff, statuses=STATUSES,
+        custom_fields=_custom_field_dicts(db, bid),
+        field_values=field_values,
+        ticket_field_values=ticket_field_values,
     )
 
 
@@ -813,9 +904,22 @@ def change_status(ticket_id):
         flash("That is not a valid status.")
         return redirect(url_for("ticket_detail", ticket_id=ticket_id))
     db = get_db()
+    bid = current_business_id()
+    ticket = db.execute(
+        "SELECT id, title FROM tickets WHERE id = ? AND business_id = ?",
+        (ticket_id, bid),
+    ).fetchone()
+    if ticket is None:
+        flash("That ticket was not found.")
+        return redirect(url_for("tickets"))
     db.execute(
         "UPDATE tickets SET status = ? WHERE id = ? AND business_id = ?",
-        (new_status, ticket_id, current_business_id()),
+        (new_status, ticket_id, bid),
+    )
+    notify(
+        db, bid, None,
+        "Ticket '%s' is now %s." % (ticket["title"], new_status),
+        url_for("ticket_detail", ticket_id=ticket_id),
     )
     db.commit()
     return redirect(url_for("ticket_detail", ticket_id=ticket_id))
@@ -827,19 +931,33 @@ def assign_ticket(ticket_id):
     staff_id = request.form.get("staff_id") or None
     db = get_db()
     bid = current_business_id()
+    ticket = db.execute(
+        "SELECT id, title FROM tickets WHERE id = ? AND business_id = ?",
+        (ticket_id, bid),
+    ).fetchone()
+    if ticket is None:
+        flash("That ticket was not found.")
+        return redirect(url_for("tickets"))
     # Only assign to staff in this business — check the staff member
     # exists and belongs to this business first.
+    staff_name = "Unassigned"
     if staff_id:
         member = db.execute(
-            "SELECT id FROM staff WHERE id = ? AND business_id = ?",
+            "SELECT id, name FROM staff WHERE id = ? AND business_id = ?",
             (staff_id, bid),
         ).fetchone()
         if member is None:
             flash("That staff member was not found.")
             return redirect(url_for("ticket_detail", ticket_id=ticket_id))
+        staff_name = member["name"]
     db.execute(
         "UPDATE tickets SET staff_id = ? WHERE id = ? AND business_id = ?",
         (staff_id, ticket_id, bid),
+    )
+    notify(
+        db, bid, None,
+        "Ticket '%s' is now assigned to %s." % (ticket["title"], staff_name),
+        url_for("ticket_detail", ticket_id=ticket_id),
     )
     db.commit()
     return redirect(url_for("ticket_detail", ticket_id=ticket_id))
@@ -957,6 +1075,430 @@ def add_team_member():
     )
     db.commit()
     return redirect(url_for("team"))
+
+
+# --- Reports, custom fields, notifications ---
+
+def notify(db, bid, user_id, message, link):
+    """Save an in-app notification for a business.
+
+    user_id None means everyone on the team sees it. No email is
+    sent — this product has no email set up. The caller commits.
+    """
+    db.execute(
+        "INSERT INTO notifications (business_id, user_id, message, link,"
+        " is_read, created_at) VALUES (?, ?, ?, ?, 0, ?)",
+        (bid, user_id, message, link,
+         datetime.now().isoformat(timespec="seconds")),
+    )
+
+
+# --- Custom ticket fields ---
+
+FIELD_TYPES = ("text", "dropdown", "date")
+
+
+def _business_custom_fields(db, bid):
+    """This business's extra ticket fields, in the order they were added."""
+    return db.execute(
+        "SELECT * FROM custom_fields WHERE business_id = ?"
+        " ORDER BY sort_order, id",
+        (bid,),
+    ).fetchall()
+
+
+def _field_options(field):
+    """A dropdown field's choices as a list of words."""
+    options = field["options"] or ""
+    return [o.strip() for o in options.split(",") if o.strip()]
+
+
+def _custom_field_dicts(db, bid):
+    """This business's extra fields as plain dicts, ready for templates."""
+    fields = []
+    for row in _business_custom_fields(db, bid):
+        fields.append({
+            "id": row["id"],
+            "name": row["name"],
+            "field_type": row["field_type"],
+            "options": _field_options(row),
+            "sort_order": row["sort_order"],
+        })
+    return fields
+
+
+def _save_ticket_field_values(db, bid, ticket_id, form):
+    """Save the extra field values from a ticket form.
+
+    Only this business's own fields are read, so a value posted
+    for another business's field is ignored. A dropdown value that
+    is not one of the field's choices is ignored too. An empty
+    value clears the saved value. The caller commits.
+    """
+    for field in _business_custom_fields(db, bid):
+        raw = form.get("field_%d" % field["id"], "")
+        value = raw.strip() if isinstance(raw, str) else ""
+        if field["field_type"] == "dropdown" and value:
+            if value not in _field_options(field):
+                continue
+        if not value:
+            db.execute(
+                "DELETE FROM ticket_field_values"
+                " WHERE ticket_id = ? AND field_id = ? AND business_id = ?",
+                (ticket_id, field["id"], bid),
+            )
+            continue
+        existing = db.execute(
+            "SELECT id FROM ticket_field_values"
+            " WHERE ticket_id = ? AND field_id = ? AND business_id = ?",
+            (ticket_id, field["id"], bid),
+        ).fetchone()
+        if existing:
+            db.execute(
+                "UPDATE ticket_field_values SET value = ? WHERE id = ?",
+                (value, existing["id"]),
+            )
+        else:
+            db.execute(
+                "INSERT INTO ticket_field_values"
+                " (business_id, ticket_id, field_id, value)"
+                " VALUES (?, ?, ?, ?)",
+                (bid, ticket_id, field["id"], value),
+            )
+
+
+@app.route("/settings/fields", methods=["GET", "POST"])
+@login_required
+def custom_fields():
+    """Add extra fields to your tickets, or see the ones you have."""
+    db = get_db()
+    bid = current_business_id()
+    if request.method == "POST":
+        name = request.form.get("name", "").strip()
+        field_type = request.form.get("field_type", "text")
+        if not name:
+            flash("Give the field a name.")
+            return redirect(url_for("custom_fields"))
+        if field_type not in FIELD_TYPES:
+            field_type = "text"
+        options = ""
+        if field_type == "dropdown":
+            options = ", ".join(
+                o.strip()
+                for o in request.form.get("options", "").split(",")
+                if o.strip()
+            )
+            if not options:
+                flash("A dropdown field needs at least one choice.")
+                return redirect(url_for("custom_fields"))
+        max_order = db.execute(
+            "SELECT MAX(sort_order) FROM custom_fields WHERE business_id = ?",
+            (bid,),
+        ).fetchone()[0]
+        db.execute(
+            "INSERT INTO custom_fields"
+            " (business_id, name, field_type, options, sort_order)"
+            " VALUES (?, ?, ?, ?, ?)",
+            (bid, name, field_type, options, (max_order or 0) + 1),
+        )
+        db.commit()
+        return redirect(url_for("custom_fields"))
+    return render_template(
+        "fields.html", custom_fields=_custom_field_dicts(db, bid),
+    )
+
+
+@app.route("/settings/fields/<int:field_id>/delete", methods=["POST"])
+@login_required
+def delete_custom_field(field_id):
+    """Delete one of your business's extra fields and its saved values."""
+    db = get_db()
+    bid = current_business_id()
+    db.execute(
+        "DELETE FROM ticket_field_values"
+        " WHERE field_id = ? AND business_id = ?",
+        (field_id, bid),
+    )
+    db.execute(
+        "DELETE FROM custom_fields WHERE id = ? AND business_id = ?",
+        (field_id, bid),
+    )
+    db.commit()
+    return redirect(url_for("custom_fields"))
+
+
+@app.route("/tickets/<int:ticket_id>/fields", methods=["POST"])
+@login_required
+def update_ticket_fields(ticket_id):
+    """Save the extra field values on a ticket."""
+    db = get_db()
+    bid = current_business_id()
+    ticket = db.execute(
+        "SELECT id FROM tickets WHERE id = ? AND business_id = ?",
+        (ticket_id, bid),
+    ).fetchone()
+    if ticket is None:
+        flash("That ticket was not found.")
+        return redirect(url_for("tickets"))
+    _save_ticket_field_values(db, bid, ticket_id, request.form)
+    db.commit()
+    return redirect(url_for("ticket_detail", ticket_id=ticket_id))
+
+
+# --- Reports ---
+
+def _parse_date_param(value):
+    """A ?from= / ?to= date as an ISO date string, or None when it
+    is missing or not a real date."""
+    if not value:
+        return None
+    try:
+        return date.fromisoformat(value.strip()).isoformat()
+    except (ValueError, AttributeError):
+        return None
+
+
+def _format_duration(total_seconds):
+    """Seconds as plain words, like '3 hours 20 minutes'."""
+    minutes = int(round(total_seconds / 60))
+    if minutes < 60:
+        return "%d minutes" % minutes
+    hours, mins = divmod(minutes, 60)
+    if hours < 24:
+        return "%d hours %d minutes" % (hours, mins)
+    days, hours = divmod(hours, 24)
+    return "%d days %d hours" % (days, hours)
+
+
+def _rating_bucket(value):
+    """Sort one satisfaction rating into happy, okay or unhappy.
+
+    Ratings can be words (happy / okay / unhappy) or numbers
+    (5 down to 1). Anything else is ignored.
+    """
+    if value is None:
+        return None
+    if isinstance(value, (int, float)):
+        if value >= 4:
+            return "happy"
+        if value == 3:
+            return "okay"
+        return "unhappy"
+    text = str(value).strip().lower()
+    if text in ("happy", "satisfied", "good", "great", "positive"):
+        return "happy"
+    if text in ("okay", "ok", "neutral", "fine", "average"):
+        return "okay"
+    if text in ("unhappy", "unsatisfied", "bad", "poor", "negative"):
+        return "unhappy"
+    try:
+        return _rating_bucket(float(text))
+    except ValueError:
+        return None
+
+
+def _rating_score(value):
+    """A rating as a number out of 5, for the average. Words count
+    as happy = 5, okay = 3, unhappy = 1."""
+    if isinstance(value, (int, float)):
+        return float(value)
+    bucket = _rating_bucket(value)
+    return {"happy": 5.0, "okay": 3.0, "unhappy": 1.0}.get(bucket)
+
+
+@app.route("/reports")
+@login_required
+def reports():
+    """How this business's tickets are doing: counts by status,
+    agent, customer and category, response and resolution times,
+    and a satisfaction summary. A ?from= / ?to= date range narrows
+    the counts to tickets created in that range.
+
+    Response times and ratings come from other teams' tables
+    (tickets.created_at / first_response_at / resolved_at and
+    ticket_ratings). They may not exist yet — when they do not,
+    the page says so instead of crashing.
+    """
+    db = get_db()
+    bid = current_business_id()
+    date_from = _parse_date_param(request.args.get("from", ""))
+    date_to = _parse_date_param(request.args.get("to", ""))
+    clauses = []
+    args = [bid]
+    if date_from:
+        clauses.append("t.created_date >= ?")
+        args.append(date_from)
+    if date_to:
+        clauses.append("t.created_date <= ?")
+        args.append(date_to)
+    date_sql = (" AND " + " AND ".join(clauses)) if clauses else ""
+
+    total = db.execute(
+        "SELECT COUNT(*) FROM tickets t WHERE t.business_id = ?" + date_sql,
+        args,
+    ).fetchone()[0]
+
+    by_status_rows = db.execute(
+        "SELECT status, COUNT(*) AS n FROM tickets t"
+        " WHERE t.business_id = ?" + date_sql + " GROUP BY status",
+        args,
+    ).fetchall()
+    by_status = {row["status"]: row["n"] for row in by_status_rows}
+    status_counts = [(s, by_status.get(s, 0)) for s in STATUSES]
+
+    by_agent = db.execute(
+        "SELECT COALESCE(s.name, 'Unassigned') AS name, COUNT(*) AS n"
+        " FROM tickets t LEFT JOIN staff s ON s.id = t.staff_id"
+        " WHERE t.business_id = ?" + date_sql
+        + " GROUP BY s.id ORDER BY n DESC, name",
+        args,
+    ).fetchall()
+    by_customer = db.execute(
+        "SELECT COALESCE(c.name, 'No customer') AS name, COUNT(*) AS n"
+        " FROM tickets t LEFT JOIN customers c ON c.id = t.customer_id"
+        " WHERE t.business_id = ?" + date_sql
+        + " GROUP BY c.id ORDER BY n DESC, name",
+        args,
+    ).fetchall()
+    by_category = db.execute(
+        "SELECT category, COUNT(*) AS n FROM tickets t"
+        " WHERE t.business_id = ?" + date_sql
+        + " GROUP BY category ORDER BY n DESC, category",
+        args,
+    ).fetchall()
+
+    # Response and resolution times — only when the other team has
+    # added the SLA columns to tickets.
+    ticket_cols = _table_columns(db, "tickets")
+    sla_tracked = {"created_at", "first_response_at", "resolved_at"} <= ticket_cols
+    avg_first_response = None
+    avg_resolution = None
+    if sla_tracked:
+        first_seconds = []
+        resolve_seconds = []
+        for row in db.execute(
+            "SELECT created_at, first_response_at, resolved_at"
+            " FROM tickets t WHERE t.business_id = ?" + date_sql,
+            args,
+        ).fetchall():
+            try:
+                created = (
+                    datetime.fromisoformat(row["created_at"])
+                    if row["created_at"] else None
+                )
+                first = (
+                    datetime.fromisoformat(row["first_response_at"])
+                    if row["first_response_at"] else None
+                )
+                resolved = (
+                    datetime.fromisoformat(row["resolved_at"])
+                    if row["resolved_at"] else None
+                )
+            except (ValueError, TypeError):
+                continue
+            if created and first and first >= created:
+                first_seconds.append((first - created).total_seconds())
+            if created and resolved and resolved >= created:
+                resolve_seconds.append((resolved - created).total_seconds())
+        if first_seconds:
+            avg_first_response = _format_duration(
+                sum(first_seconds) / len(first_seconds)
+            )
+        if resolve_seconds:
+            avg_resolution = _format_duration(
+                sum(resolve_seconds) / len(resolve_seconds)
+            )
+
+    # Satisfaction — only when the other team's ticket_ratings
+    # table exists and has a rating column.
+    ratings = None
+    if _table_exists(db, "ticket_ratings"):
+        rating_cols = _table_columns(db, "ticket_ratings")
+        if "rating" in rating_cols and "ticket_id" in rating_cols:
+            counts = {"happy": 0, "okay": 0, "unhappy": 0}
+            scores = []
+            for row in db.execute(
+                "SELECT r.rating FROM ticket_ratings r"
+                " JOIN tickets t ON t.id = r.ticket_id"
+                " WHERE t.business_id = ?" + date_sql,
+                args,
+            ).fetchall():
+                bucket = _rating_bucket(row["rating"])
+                if bucket:
+                    counts[bucket] += 1
+                score = _rating_score(row["rating"])
+                if score is not None:
+                    scores.append(score)
+            ratings = {
+                "happy": counts["happy"],
+                "okay": counts["okay"],
+                "unhappy": counts["unhappy"],
+                "average": (
+                    sum(scores) / len(scores) if scores else None
+                ),
+                "total": sum(counts.values()),
+            }
+
+    return render_template(
+        "reports.html",
+        date_from=date_from,
+        date_to=date_to,
+        total_tickets=total,
+        status_counts=status_counts,
+        by_agent=by_agent,
+        by_customer=by_customer,
+        by_category=by_category,
+        sla_tracked=sla_tracked,
+        avg_first_response=avg_first_response,
+        avg_resolution=avg_resolution,
+        ratings=ratings,
+    )
+
+
+# --- Notifications ---
+
+@app.route("/notifications")
+@login_required
+def notifications():
+    """Your business's notifications, newest first."""
+    db = get_db()
+    rows = db.execute(
+        "SELECT * FROM notifications"
+        " WHERE business_id = ? AND (user_id IS NULL OR user_id = ?)"
+        " ORDER BY created_at DESC, id DESC",
+        (current_business_id(), session["user_id"]),
+    ).fetchall()
+    return render_template("notifications.html", notifications=rows)
+
+
+@app.route("/notifications/read-all", methods=["POST"])
+@login_required
+def notifications_read_all():
+    """Mark every notification for this user as read."""
+    db = get_db()
+    db.execute(
+        "UPDATE notifications SET is_read = 1"
+        " WHERE business_id = ? AND is_read = 0"
+        " AND (user_id IS NULL OR user_id = ?)",
+        (current_business_id(), session["user_id"]),
+    )
+    db.commit()
+    return redirect(url_for("notifications"))
+
+
+@app.route("/notifications/<int:notification_id>/read", methods=["POST"])
+@login_required
+def notification_read(notification_id):
+    """Mark one notification as read."""
+    db = get_db()
+    db.execute(
+        "UPDATE notifications SET is_read = 1"
+        " WHERE id = ? AND business_id = ?"
+        " AND (user_id IS NULL OR user_id = ?)",
+        (notification_id, current_business_id(), session["user_id"]),
+    )
+    db.commit()
+    return redirect(url_for("notifications"))
 
 
 # ---------------------------------------------------------------------------

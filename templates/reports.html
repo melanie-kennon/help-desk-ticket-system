@@ -1,0 +1,71 @@
+{% extends "base.html" %}
+{% block title %}Reports — TicketTidy{% endblock %}
+{% block content %}
+<h2>Reports</h2>
+<p>How your tickets are doing. Pick a date range to narrow the numbers down to tickets created in that range.</p>
+
+<form method="get" action="{{ url_for('reports') }}">
+  <label for="from">From</label>
+  <input type="date" id="from" name="from" value="{{ date_from or '' }}">
+  <label for="to">To</label>
+  <input type="date" id="to" name="to" value="{{ date_to or '' }}">
+  <button type="submit">Show reports</button>
+  <a href="{{ url_for('reports') }}">Clear dates</a>
+</form>
+
+<p>{{ total_tickets }} ticket{{ "s" if total_tickets != 1 }} in this range.</p>
+
+<h3>Tickets by status</h3>
+<table id="by-status">
+  <tr><th>Status</th><th>Tickets</th></tr>
+  {% for status, count in status_counts %}
+  <tr><td>{{ status }}</td><td>{{ count }}</td></tr>
+  {% endfor %}
+</table>
+
+<h3>Tickets by agent</h3>
+<table id="by-agent">
+  <tr><th>Agent</th><th>Tickets</th></tr>
+  {% for row in by_agent %}
+  <tr><td>{{ row["name"] }}</td><td>{{ row["n"] }}</td></tr>
+  {% endfor %}
+</table>
+
+<h3>Tickets by customer</h3>
+<table id="by-customer">
+  <tr><th>Customer</th><th>Tickets</th></tr>
+  {% for row in by_customer %}
+  <tr><td>{{ row["name"] }}</td><td>{{ row["n"] }}</td></tr>
+  {% endfor %}
+</table>
+
+<h3>Tickets by category</h3>
+<table id="by-category">
+  <tr><th>Category</th><th>Tickets</th></tr>
+  {% for row in by_category %}
+  <tr><td>{{ row["category"] }}</td><td>{{ row["n"] }}</td></tr>
+  {% endfor %}
+</table>
+
+<h3>Response and resolution times</h3>
+{% if sla_tracked %}
+<table>
+  <tr><th>Average first response time</th><td>{{ avg_first_response or "No tickets with a first response time yet" }}</td></tr>
+  <tr><th>Average resolution time</th><td>{{ avg_resolution or "No tickets with a resolution time yet" }}</td></tr>
+</table>
+{% else %}
+<p>Response and resolution times are not tracked yet.</p>
+{% endif %}
+
+<h3>Satisfaction</h3>
+{% if ratings is none %}
+<p>No ratings yet.</p>
+{% else %}
+<table id="satisfaction">
+  <tr><th>Happy</th><td>{{ ratings["happy"] }}</td></tr>
+  <tr><th>Okay</th><td>{{ ratings["okay"] }}</td></tr>
+  <tr><th>Unhappy</th><td>{{ ratings["unhappy"] }}</td></tr>
+  <tr><th>Average</th><td>{% if ratings["average"] is not none %}{{ "%.1f" % ratings["average"] }} out of 5{% else %}&mdash;{% endif %}</td></tr>
+</table>
+{% endif %}
+{% endblock %}

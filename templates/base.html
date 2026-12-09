@@ -23,6 +23,9 @@
       <a href="{{ url_for('customers') }}">Customers</a>
       <a href="{{ url_for('staff_list') }}">Staff</a>
       <a href="{{ url_for('team') }}">Team</a>
+      <a href="{{ url_for('reports') }}">Reports</a>
+      <a href="{{ url_for('notifications') }}">Notifications{% if unread_notifications %} ({{ unread_notifications }}){% endif %}</a>
+      <a href="{{ url_for('custom_fields') }}">Ticket Fields</a>
       <a href="{{ url_for('billing') }}">Billing</a>
       <a href="{{ url_for('export_excel') }}">Export to Excel</a>
       {% endif %}

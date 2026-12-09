@@ -9,8 +9,55 @@
   <tr><th>Customer</th><td>{{ ticket["customer_name"] or "-" }}{% if ticket["customer_email"] %} ({{ ticket["customer_email"] }}){% endif %}</td></tr>
   <tr><th>Assigned To</th><td>{{ ticket["staff_name"] or "Unassigned" }}</td></tr>
   <tr><th>Created</th><td>{{ ticket["created_date"] }}</td></tr>
+  <tr><th>First reply due</th><td>{% if sla["first_response_due"] %}{{ sla["first_response_due"].strftime("%Y-%m-%d %H:%M") }}{% else %}-{% endif %}</td></tr>
+  <tr><th>Fix due</th><td>{% if sla["resolve_due"] %}{{ sla["resolve_due"].strftime("%Y-%m-%d %H:%M") }}{% else %}-{% endif %}</td></tr>
+  <tr><th>First reply</th><td>{{ ticket["first_response_at"] or "Not yet" }}</td></tr>
+  {% if sla["due_text"] %}
+  <tr><th>Due</th><td>{% if sla["due_text"] == "Overdue" %}<span class="low-stock">Overdue</span>{% else %}{{ sla["due_text"] }}{% endif %}</td></tr>
+  {% endif %}
   <tr><th>Description</th><td>{{ ticket["description"] }}</td></tr>
 </table>
+
+<h3>Tags</h3>
+{% if tags %}
+<div>
+  {% for t in tags %}
+  <span>{{ t["tag"] }}</span>
+  <form class="inline" method="post" action="{{ url_for('remove_tag', ticket_id=ticket['id']) }}">
+    <input type="hidden" name="tag" value="{{ t['tag'] }}">
+    <button type="submit">Remove</button>
+  </form>
+  {% endfor %}
+</div>
+{% else %}
+<p>No tags yet.</p>
+{% endif %}
+<form method="post" action="{{ url_for('add_tag', ticket_id=ticket['id']) }}">
+  <input type="text" name="tag" placeholder="Add a tag...">
+  <button type="submit">Add tag</button>
+</form>
+
+<h3>Time spent: {{ total_time_text }}</h3>
+{% if time_entries %}
+<table>
+  <tr><th>Date</th><th>Minutes</th><th>Note</th><th>By</th></tr>
+  {% for entry in time_entries %}
+  <tr>
+    <td>{{ entry["entry_date"] }}</td>
+    <td>{{ entry["minutes"] }}</td>
+    <td>{{ entry["note"] or "-" }}</td>
+    <td>{{ entry["user_name"] or "-" }}</td>
+  </tr>
+  {% endfor %}
+</table>
+{% else %}
+<p>No time logged yet.</p>
+{% endif %}
+<form method="post" action="{{ url_for('add_time_entry', ticket_id=ticket['id']) }}">
+  <input type="number" name="minutes" min="1" placeholder="Minutes" required>
+  <input type="text" name="note" placeholder="What did you do? (optional)">
+  <button type="submit">Log time</button>
+</form>
 
 <h3>Change status</h3>
 <form method="post" action="{{ url_for('change_status', ticket_id=ticket['id']) }}">

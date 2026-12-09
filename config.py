@@ -9,6 +9,23 @@ billing page tells each business their trial is free and that
 payment setup is still in progress.
 """
 
+# Reply and fix timers, by priority. Plain clock math — how many
+# hours a business has to send a first reply, and to fix the
+# ticket, counted from when the ticket was made. There is no AI
+# here: a ticket is overdue when the clock runs out.
+SLA_FIRST_RESPONSE_HOURS = {
+    "Urgent": 1,
+    "High": 4,
+    "Medium": 8,
+    "Low": 24,
+}
+SLA_RESOLVE_HOURS = {
+    "Urgent": 8,
+    "High": 24,
+    "Medium": 48,
+    "Low": 72,
+}
+
 # The monthly plan every business moves to after the free trial.
 PLAN_NAME = "Starter"
 PLAN_PRICE_DOLLARS = 19

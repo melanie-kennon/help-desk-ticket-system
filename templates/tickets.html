@@ -23,6 +23,21 @@
     <option value="{{ c }}" {% if category == c %}selected{% endif %}>{{ c }}</option>
     {% endfor %}
   </select>
+  <select name="staff_id">
+    <option value="">All staff</option>
+    {% for member in staff %}
+    <option value="{{ member['id'] }}" {% if staff_id == member['id']|string %}selected{% endif %}>{{ member["name"] }}</option>
+    {% endfor %}
+  </select>
+  <select name="customer_id">
+    <option value="">All customers</option>
+    {% for c in customers %}
+    <option value="{{ c['id'] }}" {% if customer_id == c['id']|string %}selected{% endif %}>{{ c["name"] }}</option>
+    {% endfor %}
+  </select>
+  <input type="text" name="tag" placeholder="Tag..." value="{{ tag }}">
+  <label>From <input type="date" name="from" value="{{ date_from }}"></label>
+  <label>To <input type="date" name="to" value="{{ date_to }}"></label>
   <button type="submit">Search / Filter</button>
   <a href="{{ url_for('tickets') }}">Clear</a>
 </form>
@@ -31,7 +46,7 @@
 
 {% if tickets %}
 <table>
-  <tr><th>Date</th><th>Title</th><th>Customer</th><th>Assigned To</th><th>Category</th><th>Priority</th><th>Status</th></tr>
+  <tr><th>Date</th><th>Title</th><th>Customer</th><th>Assigned To</th><th>Category</th><th>Priority</th><th>Status</th><th>Tags</th><th>Due</th></tr>
   {% for ticket in tickets %}
   <tr>
     <td>{{ ticket["created_date"] }}</td>
@@ -41,6 +56,8 @@
     <td>{{ ticket["category"] }}</td>
     <td>{{ ticket["priority"] }}</td>
     <td>{{ ticket["status"] }}</td>
+    <td>{{ ticket_tags.get(ticket["id"], []) | join(", ") or "-" }}</td>
+    <td>{% if sla_labels.get(ticket["id"]) == "Overdue" %}<span class="low-stock">Overdue</span>{% else %}{{ sla_labels.get(ticket["id"], "") }}{% endif %}</td>
   </tr>
   {% endfor %}
 </table>

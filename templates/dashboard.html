@@ -47,6 +47,17 @@
 </div>
 {% endif %}
 
+{% if overdue_tickets %}
+<div class="alert alert-danger">
+  <strong>Overdue — past the promised time:</strong>
+  <ul>
+    {% for item in overdue_tickets %}
+    <li><a href="{{ url_for('ticket_detail', ticket_id=item.ticket['id']) }}">{{ item.ticket["title"] }}</a> — missed {{ item.missed }}</li>
+    {% endfor %}
+  </ul>
+</div>
+{% endif %}
+
 <div class="charts">
   <div class="chart-box">
     <h3>Tickets by Status</h3>

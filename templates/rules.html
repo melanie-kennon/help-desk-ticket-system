@@ -1,0 +1,69 @@
+{% extends "base.html" %}
+{% block title %}Simple Rules — TicketTidy{% endblock %}
+{% block content %}
+<h2>Simple Rules</h2>
+<p>Rules are simple if-this-then-that triggers. TicketTidy has no AI.</p>
+<p>When a new ticket is created, each rule checks whether its keyword appears in the ticket's title or description (any case). If it does, the rule does its one action. Rules run in the order shown below.</p>
+
+{% if rules %}
+<table>
+  <tr><th>Name</th><th>Keyword</th><th>Action</th><th>Value</th><th>On?</th><th></th><th></th></tr>
+  {% for rule in rules %}
+  <tr>
+    <td>{{ rule["name"] }}</td>
+    <td>{{ rule["keyword"] }}</td>
+    <td>{{ rule["action"] }}</td>
+    <td>
+      {% if rule["action"] == "assign" %}
+        {% for member in staff %}{% if member["id"]|string == rule["action_value"] %}{{ member["name"] }}{% endif %}{% endfor %}
+      {% else %}
+        {{ rule["action_value"] }}
+      {% endif %}
+    </td>
+    <td>{{ "Yes" if rule["is_active"] else "No" }}</td>
+    <td>
+      <form method="post" action="{{ url_for('toggle_rule', rule_id=rule['id']) }}">
+        <button type="submit">{{ "Turn off" if rule["is_active"] else "Turn on" }}</button>
+      </form>
+    </td>
+    <td>
+      <form method="post" action="{{ url_for('delete_rule', rule_id=rule['id']) }}" onsubmit="return confirm('Delete this rule?');">
+        <button type="submit" class="danger">Delete</button>
+      </form>
+    </td>
+  </tr>
+  {% endfor %}
+</table>
+{% else %}
+<p>No rules yet. Add one below.</p>
+{% endif %}
+
+<h3>Add a rule</h3>
+<form method="post" action="{{ url_for('add_rule') }}">
+  <p>
+    <label>Name<br><input type="text" name="name" required></label>
+  </p>
+  <p>
+    <label>Keyword<br><input type="text" name="keyword" required></label>
+  </p>
+  <p>
+    <label>Action<br>
+      <select name="action">
+        <option value="assign">Assign to a staff member</option>
+        <option value="priority">Set priority</option>
+        <option value="tag">Add a tag</option>
+      </select>
+    </label>
+  </p>
+  <p>
+    <label>Value<br><input type="text" name="action_value" required></label>
+  </p>
+  <p>For "assign", the value is the staff member's number:
+    {% for member in staff %}{{ member["name"] }} ({{ member["id"] }}){% if not loop.last %}, {% endif %}{% endfor %}.
+    For "priority", the value is Low, Medium, High or Urgent.
+    For "tag", the value is the tag word.</p>
+  <button type="submit">Add rule</button>
+</form>
+
+<p><a href="{{ url_for('dashboard') }}">Back to dashboard</a></p>
+{% endblock %}

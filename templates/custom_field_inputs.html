@@ -1,0 +1,15 @@
+{% for field in custom_fields %}
+<label for="field_{{ field['id'] }}">{{ field["name"] }}</label>
+{% if field["field_type"] == "dropdown" %}
+<select id="field_{{ field['id'] }}" name="field_{{ field['id'] }}">
+  <option value="">— None —</option>
+  {% for option in field["options"] %}
+  <option value="{{ option }}" {% if field_values.get(field["id"]) == option %}selected{% endif %}>{{ option }}</option>
+  {% endfor %}
+</select>
+{% elif field["field_type"] == "date" %}
+<input type="date" id="field_{{ field['id'] }}" name="field_{{ field['id'] }}" value="{{ field_values.get(field['id'], '') }}">
+{% else %}
+<input type="text" id="field_{{ field['id'] }}" name="field_{{ field['id'] }}" value="{{ field_values.get(field['id'], '') }}">
+{% endif %}
+{% endfor %}

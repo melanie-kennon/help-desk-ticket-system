@@ -34,6 +34,7 @@
       <option value="{{ p }}" {% if p == "Medium" %}selected{% endif %}>{{ p }}</option>
       {% endfor %}
     </select>
+    {% include "custom_field_inputs.html" %}
     <button type="submit">Create ticket</button>
   </form>
 </div>

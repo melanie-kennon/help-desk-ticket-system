@@ -10,3 +10,6 @@ helpdesk-report.xlsx
 
 # Generated export files from tests
 *.xlsx
+
+# Uploaded ticket files (per-business, on the app's disk)
+uploads/

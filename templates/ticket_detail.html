@@ -107,6 +107,23 @@
   <button type="submit">Log time</button>
 </form>
 
+{% if ticket_field_values %}
+<h3>Extra details</h3>
+<table>
+  {% for item in ticket_field_values %}
+  <tr><th>{{ item["name"] }}</th><td>{{ item["value"] }}</td></tr>
+  {% endfor %}
+</table>
+{% endif %}
+
+{% if custom_fields %}
+<h3>Edit extra details</h3>
+<form method="post" action="{{ url_for('update_ticket_fields', ticket_id=ticket['id']) }}">
+  {% include "custom_field_inputs.html" %}
+  <button type="submit">Save extra details</button>
+</form>
+{% endif %}
+
 <h3>Change status</h3>
 <form method="post" action="{{ url_for('change_status', ticket_id=ticket['id']) }}">
   <select name="status">

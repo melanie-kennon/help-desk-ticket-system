@@ -1,0 +1,27 @@
+{% extends "base.html" %}
+{% block title %}Notifications — TicketTidy{% endblock %}
+{% block content %}
+<h2>Notifications</h2>
+{% if notifications %}
+<form method="post" action="{{ url_for('notifications_read_all') }}">
+  <button type="submit">Mark all read</button>
+</form>
+<ul>
+  {% for note in notifications %}
+  <li>
+    {% if note["link"] %}<a href="{{ note['link'] }}">{{ note["message"] }}</a>{% else %}{{ note["message"] }}{% endif %}
+    &mdash; {{ note["created_at"] }}
+    {% if not note["is_read"] %}
+    <form method="post" action="{{ url_for('notification_read', notification_id=note['id']) }}" style="display:inline">
+      <button type="submit">Mark read</button>
+    </form>
+    {% else %}
+    (read)
+    {% endif %}
+  </li>
+  {% endfor %}
+</ul>
+{% else %}
+<p>No notifications yet.</p>
+{% endif %}
+{% endblock %}

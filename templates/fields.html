@@ -1,0 +1,43 @@
+{% extends "base.html" %}
+{% block title %}Ticket Fields — TicketTidy{% endblock %}
+{% block content %}
+<h2>Ticket Fields</h2>
+<p>Add extra details to your tickets, like a serial number or a device type. They show up on the new ticket form and on each ticket.</p>
+
+{% if custom_fields %}
+<table>
+  <tr><th>Name</th><th>Type</th><th>Choices</th><th></th></tr>
+  {% for field in custom_fields %}
+  <tr>
+    <td>{{ field["name"] }}</td>
+    <td>{{ field["field_type"] }}</td>
+    <td>{{ field["options"]|join(", ") or "-" }}</td>
+    <td>
+      <form method="post" action="{{ url_for('delete_custom_field', field_id=field['id']) }}" onsubmit="return confirm('Delete this field and all its saved values?');">
+        <button type="submit" class="danger">Delete</button>
+      </form>
+    </td>
+  </tr>
+  {% endfor %}
+</table>
+{% else %}
+<p>No extra fields yet.</p>
+{% endif %}
+
+<h3>Add a field</h3>
+<div class="form-box">
+  <form method="post" action="{{ url_for('custom_fields') }}">
+    <label for="name">Field name</label>
+    <input type="text" id="name" name="name" required>
+    <label for="field_type">Type</label>
+    <select id="field_type" name="field_type">
+      <option value="text">Text</option>
+      <option value="dropdown">Dropdown (pick from a list)</option>
+      <option value="date">Date</option>
+    </select>
+    <label for="options">Choices for a dropdown, separated by commas</label>
+    <input type="text" id="options" name="options" placeholder="Small, Medium, Large">
+    <button type="submit">Add field</button>
+  </form>
+</div>
+{% endblock %}

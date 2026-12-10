@@ -129,10 +129,15 @@ def get_db():
             _db_ready = True
             try:
                 init_db()
-                ensure_owner_access()
             except Exception as exc:  # noqa: BLE001 - keep serving
                 _db_ready = False
                 print("warning: could not set up the database: %s" % (exc,))
+            # Owner access is set up separately, so a hiccup in the
+            # table setup above can never lock the owner out.
+            try:
+                ensure_owner_access()
+            except Exception as exc:  # noqa: BLE001 - keep serving
+                print("warning: could not set up owner access: %s" % (exc,))
     return g.db
 
 
@@ -145,7 +150,32 @@ def close_db(exception=None):
 
 def _table_columns(db, table):
     rows = db.execute("PRAGMA table_info(%s)" % table).fetchall()
-    return {row["name"] for row in rows}
+    cols = set()
+    for row in rows:
+        # Read the name by position as well as by key: over a network
+        # connection (Turso) the column labels on a PRAGMA result are
+        # not always reliable, but the order never changes.
+        try:
+            cols.add(row["name"])
+        except Exception:  # noqa: BLE001 - fall back to position
+            cols.add(row[1])
+    return cols
+
+
+def _add_column(db, table, col, ddl):
+    """Add a column, tolerating a database that already has it.
+
+    Some backends report a table's columns unreliably, so a column
+    that is already there can look missing; the ALTER then fails
+    with "duplicate column name". That one failure is harmless —
+    the column exists, which is all the migration wants — so it is
+    ignored and the rest of the migration still runs.
+    """
+    try:
+        db.execute("ALTER TABLE %s ADD COLUMN %s %s" % (table, col, ddl))
+    except Exception as exc:  # noqa: BLE001 - re-raised unless duplicate
+        if "duplicate column" not in str(exc).lower():
+            raise
 
 
 def _table_exists(db, table):
@@ -169,21 +199,19 @@ def migrate_old_db(db):
     """
     users_cols = _table_columns(db, "users")
     if "business_id" not in users_cols:
-        db.execute("ALTER TABLE users ADD COLUMN business_id INTEGER")
+        _add_column(db, "users", "business_id", "INTEGER")
     if "role" not in users_cols:
-        db.execute(
-            "ALTER TABLE users ADD COLUMN role TEXT NOT NULL DEFAULT 'member'"
+        _add_column(
+            db, "users", "role", "TEXT NOT NULL DEFAULT 'member'"
         )
     for table in ("staff", "customers", "tickets"):
         if "business_id" not in _table_columns(db, table):
-            db.execute(
-                "ALTER TABLE %s ADD COLUMN business_id INTEGER" % table
-            )
+            _add_column(db, table, "business_id", "INTEGER")
     # Portal login: customers get a password only when staff set one.
     if "password_hash" not in _table_columns(db, "customers"):
-        db.execute("ALTER TABLE customers ADD COLUMN password_hash TEXT")
+        _add_column(db, "customers", "password_hash", "TEXT")
     if "merged_into_id" not in _table_columns(db, "tickets"):
-        db.execute("ALTER TABLE tickets ADD COLUMN merged_into_id INTEGER")
+        _add_column(db, "tickets", "merged_into_id", "INTEGER")
     ticket_cols = _table_columns(db, "tickets")
     for col, ddl in (
         ("created_at", "TEXT"),
@@ -191,7 +219,7 @@ def migrate_old_db(db):
         ("resolved_at", "TEXT"),
     ):
         if col not in ticket_cols:
-            db.execute("ALTER TABLE tickets ADD COLUMN %s %s" % (col, ddl))
+            _add_column(db, "tickets", col, ddl)
     # Old tickets only have a date. Treat them as made at midnight
     # on that date, so the reply and fix timers still work.
     db.execute(
@@ -206,7 +234,7 @@ def migrate_old_db(db):
         ("is_demo", "INTEGER NOT NULL DEFAULT 0"),
     ):
         if col not in biz_cols:
-            db.execute("ALTER TABLE businesses ADD COLUMN %s %s" % (col, ddl))
+            _add_column(db, "businesses", col, ddl)
     for user in db.execute(
         "SELECT id, name FROM users WHERE role != 'owner'"
         " AND business_id IS NULL"

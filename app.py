@@ -189,6 +189,32 @@ def _table_exists(db, table):
     return row[0] > 0
 
 
+def _business_dict(row):
+    """Turn a businesses row into a plain dict, read by position.
+
+    Over a network connection (Turso) the column labels a result
+    comes back with are not always reliable, and a label that does
+    not match makes the value render as blank — the dashboard
+    showed "— plan." for a business that was on its free trial.
+    The values themselves always arrive in table order, so read
+    them by position and give them their names here. The first
+    seven values are the businesses columns; anything after them
+    (counts added by the admin list query) is passed through by
+    the caller.
+    """
+    if row is None:
+        return None
+    return {
+        "id": row[0],
+        "name": row[1],
+        "plan": row[2],
+        "trial_ends": row[3],
+        "subscription_status": row[4],
+        "is_demo": row[5],
+        "created_date": row[6],
+    }
+
+
 def migrate_old_db(db):
     """Bring a database made by the single-business version up to date.
 
@@ -803,7 +829,7 @@ def logout():
 def admin():
     """List every business on the product, with user and ticket counts."""
     db = get_db()
-    businesses = db.execute(
+    rows = db.execute(
         """
         SELECT b.*,
           (SELECT COUNT(*) FROM users u WHERE u.business_id = b.id)
@@ -814,6 +840,12 @@ def admin():
         ORDER BY b.created_date DESC, b.id DESC
         """
     ).fetchall()
+    businesses = []
+    for row in rows:
+        business = _business_dict(row)
+        business["user_count"] = row[7]
+        business["ticket_count"] = row[8]
+        businesses.append(business)
     return render_template("admin.html", businesses=businesses)
 
 
@@ -822,9 +854,9 @@ def admin():
 def admin_business(business_id):
     """One business, as the owner sees it: its users and its tickets."""
     db = get_db()
-    business = db.execute(
+    business = _business_dict(db.execute(
         "SELECT * FROM businesses WHERE id = ?", (business_id,)
-    ).fetchone()
+    ).fetchone())
     if business is None:
         flash("That business was not found.")
         return redirect(url_for("admin"))
@@ -858,9 +890,9 @@ def admin_business(business_id):
 def dashboard():
     db = get_db()
     bid = current_business_id()
-    business = db.execute(
+    business = _business_dict(db.execute(
         "SELECT * FROM businesses WHERE id = ?", (bid,)
-    ).fetchone()
+    ).fetchone())
 
     def count(where, args=()):
         return db.execute(
@@ -2819,9 +2851,9 @@ def notification_read(notification_id):
 @login_required
 def billing():
     db = get_db()
-    business = db.execute(
+    business = _business_dict(db.execute(
         "SELECT * FROM businesses WHERE id = ?", (current_business_id(),)
-    ).fetchone()
+    ).fetchone())
     return render_template(
         "billing.html",
         business=business,

@@ -70,6 +70,9 @@ class _Cursor:
 
     def __init__(self, cursor):
         self._cursor = cursor
+        # Remember the column labels as they were when the query
+        # ran; on a network connection they can drift by fetch time.
+        self._description = cursor.description
 
     @property
     def description(self):
@@ -82,7 +85,9 @@ class _Cursor:
     def _wrap(self, row):
         if row is None:
             return None
-        columns = [d[0] for d in (self._cursor.description or [])]
+        columns = [
+            d[0] for d in (self._description or self._cursor.description or [])
+        ]
         return Row(row, columns)
 
     def fetchone(self):

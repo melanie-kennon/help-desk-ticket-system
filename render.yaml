@@ -24,3 +24,23 @@ services:
       # The key that signs login sessions.
       - key: SECRET_KEY
         sync: false
+      # Owner notification email (owner_notify.py). Get a key
+      # from the Resend dashboard (API Keys -> Create API Key).
+      # Without it, owner notices are skipped and nothing breaks.
+      - key: RESEND_API_KEY
+        sync: false
+      # The Stripe webhook signing secret (starts with whsec_).
+      # Stripe shows it once when the webhook endpoint is made:
+      # Stripe dashboard -> Developers -> Webhooks -> the
+      # TicketTidy endpoint -> Signing secret. The app's webhook
+      # route is /stripe/webhook. Without it, the webhook route
+      # safely does nothing.
+      - key: STRIPE_WEBHOOK_SECRET
+        sync: false
+      # Optional: where owner notices go, and the From address.
+      # Defaults are Melanie's preferred email and her verified
+      # Resend domain, so these two can be left unset.
+      - key: OWNER_NOTIFY_EMAIL
+        sync: false
+      - key: EMAIL_FROM
+        sync: false

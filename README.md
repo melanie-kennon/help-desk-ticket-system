@@ -100,6 +100,15 @@ staff, and change their status until they are done.
   price, with a Subscribe link to the Stripe payment link. Paying
   does not switch a plan on by itself — the owner turns it on from
   the owner admin page once the payment shows in Stripe.
+- **Owner notification emails** — the owner (Melanie) gets one
+  plain email when a new business signs up, when a business adds
+  a new team login, and when a Starter payment arrives through
+  Stripe (a signed webhook at `/stripe/webhook` — see Billing
+  below). The emails go through Resend and are set up entirely
+  with host settings; with no settings filled in they are
+  skipped quietly and the site works exactly as before. There is
+  no public contact or support form on the site, so there is no
+  form-submission email.
 - **Reports** — Export to Excel button downloads a spreadsheet with
   all of this business's tickets. The Reports page (above) shows the
   numbers on screen.
@@ -137,6 +146,39 @@ secret lives in this app. The settings live in `config.py`:
   Stripe, and the owner then sets the business's plan to
   "starter" on the owner admin page. Nothing is switched on
   automatically.
+
+## Owner notification emails
+
+One email to the owner when a business signs up, when a team
+login is added, and when a Starter payment arrives. Set these
+in the Render dashboard under Environment (all are `sync: false`
+in `render.yaml`, so Render never overwrites them):
+
+- `RESEND_API_KEY` — from the Resend dashboard (API Keys →
+  Create API Key). **Without this, no owner emails are sent**
+  and the site works exactly as before.
+- `STRIPE_WEBHOOK_SECRET` — shown by Stripe when the webhook
+  endpoint is created (starts with `whsec_`). The endpoint is
+  `https://ticket-tidy.onrender.com/stripe/webhook`, listening
+  for `checkout.session.completed` and `invoice.paid`. Without
+  it, the webhook route safely does nothing. Signup and
+  team-login emails work without it; only the payment email
+  needs it.
+- `OWNER_NOTIFY_EMAIL` — optional. Defaults to Melanie's
+  preferred email.
+- `EMAIL_FROM` — optional. Defaults to
+  `TicketTidy <hello@mail.verifiedaid.org>` (Melanie's verified
+  Resend domain; these notices go only to Melanie herself). A
+  TicketTidy-owned domain could be verified in Resend later and
+  used here instead.
+
+A send failure never breaks a signup, a team add, or a webhook:
+the worst case is a log line. Stripe can also email about
+successful payments on its own — in the Stripe dashboard that
+is a notification setting (Settings → Notifications / email
+receipts and payment notifications for the account owner); the
+in-app emails above work either way and also cover signups,
+which Stripe knows nothing about.
 
 ## Database — Turso in production, SQLite locally
 
@@ -199,6 +241,8 @@ and run it again.
 
 ## Files
 
+- `owner_notify.py` — the owner notification emails (Resend,
+  host settings only, quiet skip when not set up)
 - `app.py` — the whole website: signup, login, owner admin,
   dashboard, tickets, ticket detail, replies and internal notes,
   canned replies, customer portal and ratings, SLA timers, tags,
@@ -258,6 +302,7 @@ python3 test_sla.py
 python3 test_reports.py
 python3 test_integration.py
 python3 test_kb.py
+python3 test_owner_notify.py
 ```
 
 They test: registering a new business (business row, 30-day trial,

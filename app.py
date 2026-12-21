@@ -55,8 +55,12 @@ How it works:
   Demo login:   demo@helpdesk.com / demo1234
 """
 
+import hashlib
+import hmac
+import json
 import os
 import secrets
+import time
 from datetime import date, datetime, timedelta
 from functools import wraps
 
@@ -69,6 +73,7 @@ from werkzeug.utils import secure_filename
 
 import config
 import db as dbmod
+import owner_notify
 
 app = Flask(__name__)
 # A real site on the internet needs a long random secret key kept private.
@@ -792,6 +797,9 @@ def register():
         db.commit()
         session["user_id"] = cur.lastrowid
         session["business_id"] = bid
+        # Tell the owner a new business signed up. This never
+        # raises and is skipped when email is not set up.
+        owner_notify.notify_new_business(business_name, name, email)
         return redirect(url_for("dashboard"))
     return render_template("register.html")
 
@@ -2429,6 +2437,16 @@ def add_team_member():
          generate_password_hash(password)),
     )
     db.commit()
+    # Tell the owner a new team login was added (never raises,
+    # skipped when email is not set up).
+    business = db.execute(
+        "SELECT name FROM businesses WHERE id = ?",
+        (current_business_id(),),
+    ).fetchone()
+    owner_notify.notify_new_team_member(
+        business["name"] if business else "Unknown business",
+        name, email,
+    )
     return redirect(url_for("team"))
 
 
@@ -2439,7 +2457,8 @@ def notify(db, bid, user_id, message, link):
 
     user_id None means everyone on the team gets their own copy, so
     one person marking it read does not clear it for the rest of
-    the team. No email is sent — this product has no email set up.
+    the team. This is in-app only — the separate owner emails
+    (signups and Stripe payments) live in owner_notify.py.
     The caller commits.
     """
     now = datetime.now().isoformat(timespec="seconds")
@@ -2878,6 +2897,110 @@ def notification_read(notification_id):
 # (config.STRIPE_PAYMENT_LINK); the plan itself is switched on
 # by hand from the owner admin page after payment.
 # ---------------------------------------------------------------------------
+
+# ---------------------------------------------------------------------------
+# Stripe webhook — Stripe tells this app when a Starter payment
+# lands, and the owner gets an email (owner_notify). The plan is
+# still switched on by hand; the webhook only sends the notice.
+#
+# The signing secret comes from the STRIPE_WEBHOOK_SECRET host
+# setting and is never in this file. When it is not set, the
+# route answers 200 and does nothing, so nothing can crash
+# before the webhook is fully set up. Signatures are checked
+# with plain HMAC-SHA256, the way Stripe signs (t=...,v1=...)
+# over "<timestamp>.<raw body>".
+# ---------------------------------------------------------------------------
+
+STRIPE_WEBHOOK_TOLERANCE_SECONDS = 300
+
+
+def _verify_stripe_signature(payload, sig_header, secret):
+    """True when a Stripe-Signature header really signs payload."""
+    if not sig_header or not secret:
+        return False
+    timestamp = None
+    signatures = []
+    for part in sig_header.split(","):
+        key, _, value = part.strip().partition("=")
+        if key == "t":
+            timestamp = value
+        elif key == "v1":
+            signatures.append(value)
+    if timestamp is None or not signatures:
+        return False
+    try:
+        ts = int(timestamp)
+    except ValueError:
+        return False
+    if abs(time.time() - ts) > STRIPE_WEBHOOK_TOLERANCE_SECONDS:
+        return False
+    signed = ("%s." % timestamp).encode("utf-8") + payload
+    expected = hmac.new(
+        secret.encode("utf-8"), signed, hashlib.sha256
+    ).hexdigest()
+    return any(hmac.compare_digest(expected, sig) for sig in signatures)
+
+
+def _money_text(amount_cents, currency):
+    """Stripe counts in cents: 1900 + 'usd' -> '$19.00 USD'."""
+    if amount_cents is None:
+        return "amount not given by Stripe"
+    return "$%.2f %s" % (amount_cents / 100.0, (currency or "usd").upper())
+
+
+@app.route("/stripe/webhook", methods=["POST"])
+def stripe_webhook():
+    secret = os.environ.get("STRIPE_WEBHOOK_SECRET")
+    if not secret:
+        # Not set up yet: accept and ignore, so a stray call can
+        # never crash anything. No email can be trusted without
+        # the signature check anyway.
+        print("stripe webhook: ignored (STRIPE_WEBHOOK_SECRET not set)")
+        return jsonify({"received": True, "configured": False}), 200
+    payload = request.get_data()
+    if not _verify_stripe_signature(
+        payload, request.headers.get("Stripe-Signature", ""), secret
+    ):
+        return jsonify({"error": "signature check failed"}), 400
+    try:
+        event = json.loads(payload.decode("utf-8"))
+    except Exception:  # noqa: BLE001 - a bad body is a client error
+        return jsonify({"error": "bad json"}), 400
+    event_type = event.get("type", "")
+    obj = (event.get("data") or {}).get("object") or {}
+    try:
+        if event_type == "checkout.session.completed":
+            # A payment-link checkout finished: this is the first
+            # Starter payment. The buyer email lives on the
+            # session's customer details.
+            details = obj.get("customer_details") or {}
+            buyer = details.get("email") or obj.get("customer_email")
+            owner_notify.notify_payment(
+                buyer,
+                _money_text(obj.get("amount_total"), obj.get("currency")),
+                "new subscription",
+                "Stripe checkout session: %s" % obj.get("id", ""),
+            )
+        elif event_type == "invoice.paid":
+            # The first invoice of a new subscription also fires
+            # this event; the checkout notice above already covers
+            # that payment, so only email for later months
+            # (renewals), which have no checkout session.
+            if obj.get("billing_reason") == "subscription_cycle":
+                owner_notify.notify_payment(
+                    obj.get("customer_email"),
+                    _money_text(
+                        obj.get("amount_paid"), obj.get("currency")
+                    ),
+                    "renewal",
+                    "Stripe invoice: %s" % obj.get("id", ""),
+                )
+        # Any other event type is accepted and ignored.
+    except Exception as exc:  # noqa: BLE001 - a mail hiccup must not
+        # make Stripe think the webhook itself failed.
+        print("stripe webhook: notice failed: %s" % (exc,))
+    return jsonify({"received": True}), 200
+
 
 @app.route("/billing")
 @login_required

@@ -97,8 +97,9 @@ staff, and change their status until they are done.
 - **Team** — add more logins for your own business, so extra staff
   can work the same tickets.
 - **Billing** — shows the plan, the trial end date, and the monthly
-  price. Payment setup is still in progress, so businesses pay
-  nothing while their trial runs.
+  price, with a Subscribe link to the Stripe payment link. Paying
+  does not switch a plan on by itself — the owner turns it on from
+  the owner admin page once the payment shows in Stripe.
 - **Reports** — Export to Excel button downloads a spreadsheet with
   all of this business's tickets. The Reports page (above) shows the
   numbers on screen.
@@ -123,13 +124,19 @@ and no demo data, on purpose.
 
 ## Billing
 
-Billing is config only for now — no Stripe product, price or key
-is created here. The settings live in `config.py`:
+Payment runs through one Stripe payment link — no Stripe key or
+secret lives in this app. The settings live in `config.py`:
 
-- Plan: **Starter — $19 a month** (suggested price, to confirm)
+- Plan: **Starter — $19 a month** (confirmed by Melanie on
+  Dec 20, 2026; the "TicketTidy Starter" product, its $19/month
+  price, and the payment link were created in her Stripe
+  account that day)
 - Free trial: **30 days** for every new business
-- `STRIPE_PAYMENT_LINK` is empty until Melanie confirms the price
-  and creates the payment link in Stripe
+- `STRIPE_PAYMENT_LINK` holds the public payment link URL
+- Activation is by hand: paying starts the subscription in
+  Stripe, and the owner then sets the business's plan to
+  "starter" on the owner admin page. Nothing is switched on
+  automatically.
 
 ## Database — Turso in production, SQLite locally
 
@@ -264,7 +271,7 @@ member, that a new business starts empty and cannot see, open or
 change another business's tickets, customers, staff, charts or
 Excel export, adding a customer and a staff member, adding a team
 member who shares the business's tickets, the billing page (Starter
-plan, $19 a month, payment setup in progress), deleting a ticket,
+plan, $19 a month, with the Stripe subscribe link), deleting a ticket,
 the Excel export, logging out, that passwords in the database are
 hashed, not plain text, that registering with an email that already
 exists is refused, that a business user is refused the owner admin

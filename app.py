@@ -23,8 +23,10 @@ What it does:
   replies. Customers log in to their own portal to see only
   their tickets, and rate a resolved ticket happy, okay or unhappy.
 - Billing: every new business gets a 30-day free trial, then the
-  Starter plan (see config.py). Billing is config only for now —
-  no Stripe product or key is created here.
+  Starter plan at $19/month (see config.py). Businesses pay
+  through a Stripe payment link — no Stripe key lives in this
+  app. Paying does not change a plan by itself: the owner turns
+  the plan on by hand from the owner admin page.
 - Reports: download your business's tickets as an Excel file.
 - Reply and fix timers (SLA): plain clock math by priority,
   with an Overdue list on the dashboard. Tags on tickets, and
@@ -879,6 +881,34 @@ def admin_business(business_id):
         "admin_business.html", business=business, users=users,
         tickets=tickets,
     )
+
+
+@app.route("/admin/business/<int:business_id>/plan", methods=["POST"])
+@admin_required
+def admin_business_plan(business_id):
+    """Set a business's plan by hand (owner only).
+
+    Paying the Stripe payment link never changes a plan by
+    itself — the owner checks Stripe, then switches the plan
+    here. Only the two real plan values are accepted.
+    """
+    plan = request.form.get("plan", "")
+    if plan not in ("trial", "starter"):
+        flash("That plan is not one of the plan choices.")
+        return redirect(url_for("admin_business", business_id=business_id))
+    db = get_db()
+    business = db.execute(
+        "SELECT id FROM businesses WHERE id = ?", (business_id,)
+    ).fetchone()
+    if business is None:
+        flash("That business was not found.")
+        return redirect(url_for("admin"))
+    db.execute(
+        "UPDATE businesses SET plan = ? WHERE id = ?", (plan, business_id)
+    )
+    db.commit()
+    flash("Plan saved.")
+    return redirect(url_for("admin_business", business_id=business_id))
 
 
 # ---------------------------------------------------------------------------
@@ -2844,7 +2874,9 @@ def notification_read(notification_id):
 
 
 # ---------------------------------------------------------------------------
-# Billing — trial and plan (config only, no live payments yet)
+# Billing — trial and plan. Payment is a Stripe payment link
+# (config.STRIPE_PAYMENT_LINK); the plan itself is switched on
+# by hand from the owner admin page after payment.
 # ---------------------------------------------------------------------------
 
 @app.route("/billing")

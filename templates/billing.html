@@ -8,11 +8,17 @@
 <p>Plan: {{ plan_name }} &mdash; ${{ plan_price }} a month, after your free trial.</p>
 {% if business["plan"] == "trial" %}
 <p>Your free trial ends on {{ business["trial_ends"] }} ({{ trial_days }} days from when you signed up).</p>
-{% endif %}
 {% if payment_link %}
-<p><a href="{{ payment_link }}">Pay for the {{ plan_name }} plan</a></p>
+<p><a href="{{ payment_link }}">Subscribe to the {{ plan_name }} plan &mdash; ${{ plan_price }} a month</a></p>
+<p>That link opens a secure Stripe checkout. Paying does not switch your
+plan on by itself &mdash; once your payment shows up, the owner turns your
+{{ plan_name }} plan on by hand, usually the same day, and lets you know at
+the email address you paid with.</p>
 {% else %}
 <p>Payment setup is still in progress. You pay nothing while your trial runs — we will tell you here when payments are ready.</p>
+{% endif %}
+{% else %}
+<p>Your {{ plan_name }} plan is on. Thank you!</p>
 {% endif %}
 {% endif %}
 {% endblock %}

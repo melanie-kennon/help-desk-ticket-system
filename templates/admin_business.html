@@ -5,6 +5,19 @@
 <p>Plan: {{ business["plan"] }} &mdash; Trial ends: {{ business["trial_ends"] or "-" }} &mdash; Signed up: {{ business["created_date"] }}</p>
 <p><a href="{{ url_for('admin') }}">Back to all businesses</a></p>
 
+<h3>Plan</h3>
+<p>Paying the Stripe payment link does not change a plan by itself.
+When a business's Starter payment shows up in Stripe, set their plan
+to <strong>starter</strong> here to turn it on.</p>
+<form method="post" action="{{ url_for('admin_business_plan', business_id=business['id']) }}">
+  <label for="plan">Plan</label>
+  <select id="plan" name="plan">
+    <option value="trial" {% if business["plan"] == "trial" %}selected{% endif %}>trial</option>
+    <option value="starter" {% if business["plan"] == "starter" %}selected{% endif %}>starter</option>
+  </select>
+  <button type="submit">Save plan</button>
+</form>
+
 <h3>Users</h3>
 {% if users %}
 <table>

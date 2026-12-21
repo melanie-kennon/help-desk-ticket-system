@@ -144,11 +144,16 @@ r = client.post("/login", data={"email": "bob@acme.example", "password": "bobpas
 check("teammate logs in and sees Acme's ticket", b"Acme printer jam" in r.data)
 check("teammate sees Acme's business name", b"Acme Repairs" in r.data)
 
-# 8. Billing page shows the trial, the plan price, and no live payments yet.
+# 8. Billing page shows the trial, the plan price, and the Stripe
+#    subscribe link, and says plainly that paying does not switch
+#    the plan on by itself (the owner turns it on by hand).
 r = client.get("/billing")
 check("billing page shows the Starter plan", b"Starter" in r.data)
 check("billing page shows $19 a month", b"$19" in r.data)
-check("billing page says payment setup is in progress", b"Payment setup is still in progress" in r.data)
+check("billing page links to the Stripe payment link",
+      b"buy.stripe.com" in r.data)
+check("billing page says the owner turns the plan on by hand",
+      b"turns your" in r.data and b"by hand" in r.data)
 
 # 9. The same email cannot sign up twice, even for another business.
 client.get("/logout")
@@ -166,6 +171,34 @@ check("owner sees Beta Cafe", b"Beta Cafe" in r.data)
 r = client.get(f"/admin/business/{biz['id']}")
 check("owner opens Acme's business page", b"Acme printer jam" in r.data)
 check("owner sees Acme's users", b"Alice Owner" in r.data and b"Bob Helper" in r.data)
+
+# 10b. The owner turns a business's plan on by hand (this is how a
+#      business gets activated after paying the Stripe link), and
+#      a made-up plan value is refused.
+r = client.post(f"/admin/business/{biz['id']}/plan",
+                data={"plan": "starter"}, follow_redirects=True)
+check("owner sets Acme's plan to starter", b"Plan saved" in r.data)
+conn = db()
+check("Acme's plan is starter in the database",
+      conn.execute("SELECT plan FROM businesses WHERE id = ?",
+                   (biz["id"],)).fetchone()[0] == "starter")
+conn.close()
+r = client.post(f"/admin/business/{biz['id']}/plan",
+                data={"plan": "gold"}, follow_redirects=True)
+check("a made-up plan value is refused", b"not one of the plan choices" in r.data)
+conn = db()
+check("Acme's plan is still starter after the refused change",
+      conn.execute("SELECT plan FROM businesses WHERE id = ?",
+                   (biz["id"],)).fetchone()[0] == "starter")
+conn.close()
+client.get("/logout")
+r = client.post("/login", data={"email": "alice@acme.example", "password": "alicepass1"}, follow_redirects=True)
+check("Alice logs back in", b"Dashboard" in r.data)
+r = client.get("/billing")
+check("billing page says Acme's plan is on", b"plan is on" in r.data)
+client.get("/logout")
+r = client.post("/login", data={"email": app_module.OWNER_EMAIL, "password": "owner-test-pass"}, follow_redirects=True)
+check("owner logs back in", b"Owner Admin" in r.data)
 r = client.get("/dashboard", follow_redirects=True)
 check("owner going to /dashboard is sent to /admin", b"Owner Admin" in r.data)
 r = client.get("/", follow_redirects=True)
